@@ -95,7 +95,13 @@ impl CompiledRendererList {
             + self
                 .indirect
                 .iter()
-                .map(|p| p.draws.len() + usize::from(p.cluster.is_some()))
+                .map(|p| {
+                    if p.cluster.as_ref().is_some_and(|c| c.fallback.is_none()) {
+                        1
+                    } else {
+                        p.draws.len() + usize::from(p.cluster.is_some())
+                    }
+                })
                 .sum::<usize>()
     }
 
@@ -162,6 +168,11 @@ impl IndexedDrawSubmitter {
         for batch in 0..ordered_count {
             while pages.next_if(|page| page.batches.end <= batch).is_some() {}
             let page = pages.peek().copied().filter(|p| p.batches.contains(&batch));
+            if page.is_some_and(|p| {
+                batch != p.batches.start && p.cluster.as_ref().is_some_and(|c| c.fallback.is_none())
+            }) {
+                continue;
+            }
             let item = if let Some(p) = page {
                 &p.draws[batch - p.batches.start]
             } else {
@@ -170,11 +181,9 @@ impl IndexedDrawSubmitter {
                     .ok_or_else(|| crate::foundation::Error("missing direct draw".into()))?
             };
             if pass_groups.len() > 1 {
-                let g0 = pass_groups
-                    .get(item.group0_idx as usize)
-                    .ok_or_else(|| {
-                        crate::foundation::Error("DrawItem group0 index out of range".into())
-                    })?;
+                let g0 = pass_groups.get(item.group0_idx as usize).ok_or_else(|| {
+                    crate::foundation::Error("DrawItem group0 index out of range".into())
+                })?;
                 pass.set_bind_group(0, g0);
             }
             let pipeline = list
@@ -224,8 +233,14 @@ impl IndexedDrawSubmitter {
                 pass.set_pipeline(&draw.pipeline);
                 pass.set_bind_group(3, &draw.bindings);
                 pass.set_index_buffer(&draw.indices, 0..draw.bytes, gpu::IndexFormat::U32);
-                pass.draw_indexed_indirect(&p.commands, 0)?;
+                pass.draw_indexed_indirect(
+                    &p.commands,
+                    u64::from(draw.command) * gpu::INDEXED_ARGS_BYTES,
+                )?;
                 submitted += 1;
+                if draw.fallback.is_none() {
+                    continue;
+                }
                 pass.set_pipeline(pipeline);
             }
             match &item.geometry {
@@ -260,9 +275,14 @@ impl IndexedDrawSubmitter {
                         pass.set_vertex_buffer(1, &indirect.visible, bytes);
                         pass.draw_indexed_indirect(
                             &indirect.commands,
-                            (batch - indirect.batches.start
-                                + usize::from(indirect.cluster.is_some()))
-                                as u64
+                            ((batch - indirect.batches.start) as u64
+                                + u64::from(
+                                    indirect
+                                        .cluster
+                                        .as_ref()
+                                        .and_then(|c| c.fallback)
+                                        .unwrap_or(indirect.first_command),
+                                ))
                                 * gpu::INDEXED_ARGS_BYTES,
                         )?;
                     } else {

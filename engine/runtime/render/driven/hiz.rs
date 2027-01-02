@@ -402,6 +402,53 @@ impl View {
         }))
     }
 }
+/// Only the query shape and slot-local buffers survive. Projection,
+/// history and the recheck encoder always come from this frame.
+pub(super) struct RecordedProbe {
+    pipeline: gpu::ComputePipeline,
+    layout: gpu::BindGroupLayout,
+    phase: u32,
+    records: gfx::Buffer,
+    count: u32,
+    geometry: Option<gfx::Buffer>,
+}
+
+impl RecordedProbe {
+    pub(super) fn replay(
+        &self,
+        device: &dyn gpu::Device,
+        resources: &mut DrawResources,
+        view: &mut View,
+        first: &mut gpu::CommandEncoder,
+    ) -> Result<()> {
+        let query = Probe {
+            pipeline: self.pipeline.clone(),
+            layout: self.layout.clone(),
+            old: view
+                .old
+                .clone()
+                .ok_or_else(|| crate::foundation::Error("missing Hi-Z history".into()))?,
+            now: view.now.clone(),
+            phase: self.phase,
+        };
+        let cmd = if query.late() {
+            view.later
+                .as_mut()
+                .ok_or_else(|| crate::foundation::Error("missing Hi-Z recheck encoder".into()))?
+        } else {
+            first
+        };
+        query.dispatch(
+            device,
+            cmd,
+            resources,
+            &self.records,
+            self.count,
+            self.geometry.as_ref(),
+        )
+    }
+}
+
 impl Probe {
     pub fn late(&self) -> bool {
         self.phase != 0
@@ -410,6 +457,28 @@ impl Probe {
         self.phase == 1
     }
     pub fn encode(
+        &self,
+        device: &dyn gpu::Device,
+        cmd: &mut gpu::CommandEncoder,
+        resources: &mut DrawResources,
+        records: &gfx::Buffer,
+        n: u32,
+        geometry: Option<&gfx::Buffer>,
+    ) -> Result<()> {
+        self.dispatch(device, cmd, resources, records, n, geometry)?;
+        if resources.cull_pages.recording() {
+            resources.cull_pages.record_probe(RecordedProbe {
+                pipeline: self.pipeline.clone(),
+                layout: self.layout.clone(),
+                phase: self.phase,
+                records: records.clone(),
+                count: n,
+                geometry: geometry.cloned(),
+            });
+        }
+        Ok(())
+    }
+    fn dispatch(
         &self,
         device: &dyn gpu::Device,
         cmd: &mut gpu::CommandEncoder,

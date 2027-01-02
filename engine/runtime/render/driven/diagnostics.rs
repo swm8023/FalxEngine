@@ -30,7 +30,12 @@ pub struct PassReport {
     pub direct: DrawCounts,
     pub indirect: DrawCounts,
     pub arguments: Vec<[u32; 5]>,
+    /// Optional diagnostics for small pages. One packed index stream and
+    /// reference table per physical page, in GPU submission order.
+    pub compact: Vec<(Vec<u32>, Vec<[u32; 4]>)>,
     pub cluster_batches: u32,
+    pub cluster_pages: u32,
+    pub instance_pages: u32,
     pub node_visits: u64,
     pub subtrees_rejected: u64,
     pub skipped_nodes: u64,
@@ -41,6 +46,7 @@ pub struct PassReport {
 
 #[derive(Default, Debug, Clone)]
 pub struct FrameReport {
+    pub animation_seconds: f64,
     pub requested: SubmissionMode,
     pub actual: SubmissionMode,
     pub fallback: Option<super::FallbackReason>,
@@ -55,6 +61,10 @@ pub struct FrameReport {
     pub template_hits: u32,
     pub order_hits: u32,
     pub replayed: bool,
+    pub patched_poses: usize,
+    /// Contiguous object-buffer uploads while patching a retired slot.
+    pub pose_upload_calls: usize,
+    pub pose_upload_bytes: u64,
     pub ranges: Vec<super::ranges::RangeStats>,
     pub selections: Vec<(super::selection::Identity, Option<u8>)>,
 }
@@ -88,8 +98,9 @@ impl FrameReport {
 #[derive(Default, Clone)]
 pub(crate) struct Capture {
     pub report: FrameReport,
-    pub clusters: Vec<(usize, gfx::Buffer, u64)>,
+    pub clusters: Vec<(usize, gfx::Buffer, u64, u32)>,
     pub buffers: Vec<(usize, gfx::Buffer, u64)>,
+    pub compact: Vec<(usize, gfx::Buffer, u64, gfx::Buffer, u64)>,
 }
 
 impl Capture {
@@ -109,17 +120,43 @@ impl Capture {
             staging.push((*pass, buffer, *bytes));
         }
         let mut counters = Vec::new();
-        for (pass, src, n) in &self.clusters {
+        for (pass, src, n, batches) in &self.clusters {
             let dst = device.buffer(*n, gpu::BufferUsage::COPY_DST | gpu::BufferUsage::MAP_READ)?;
             encoder.copy_buffer(src, 0, &dst, 0, *n);
-            counters.push((*pass, dst, *n));
+            counters.push((*pass, dst, *n, *batches));
+        }
+        let mut pages = Vec::new();
+        for (pass, ib, indices, refs, entries) in &self.compact {
+            let n = *indices + *entries;
+            let cpu = device.buffer(n, gpu::BufferUsage::COPY_DST | gpu::BufferUsage::MAP_READ)?;
+            encoder.copy_buffer(ib, 0, &cpu, 0, *indices);
+            encoder.copy_buffer(refs, 0, &cpu, *indices, *entries);
+            pages.push((*pass, cpu, *indices, n));
         }
         let ticket = device.queue().submit(vec![encoder.finish()])?;
-        for (i, b, n) in counters {
+        for (pass, buffer, indices, n) in pages {
+            let row = device.read_buffer(&buffer, 0..n, ticket).await?;
+            ensure(row.len() as u64 == n, "truncated compact page")?;
+            let (ib, refs) = row.split_at(indices as usize);
+            report.passes[pass].compact.push((
+                ib.chunks_exact(4)
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+                    .collect(),
+                refs.chunks_exact(16)
+                    .map(|v| {
+                        std::array::from_fn(|i| {
+                            u32::from_le_bytes(v[i * 4..i * 4 + 4].try_into().unwrap())
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+        for (i, b, n, batches) in counters {
             let raw = device.read_buffer(&b, 0..n, ticket).await?;
             ensure(raw.len() as u64 == n, "truncated cluster counters")?;
             let pass = &mut report.passes[i];
-            pass.cluster_batches += 1;
+            pass.cluster_batches += batches;
+            pass.cluster_pages += 1;
             for row in raw.chunks_exact(32) {
                 let get = |i: usize| {
                     u64::from(u32::from_le_bytes(

@@ -11,7 +11,7 @@ use crate::rhi::{gfx, gpu};
 
 #[derive(RgPassParams)]
 struct InstanceCullParams {
-    #[rg(storage_read, name = "candidates")]
+    #[rg(storage_read, name = "candidates_v2")]
     candidates: RgHandle<BufferTag>,
     #[rg(storage_write, name = "visible")]
     visible: RgHandle<BufferTag>,
@@ -34,6 +34,7 @@ pub struct IndirectList {
     pub draws: Vec<DrawItem>,
     pub(crate) cluster: Option<super::clusters::Draw>,
     pub batches: std::ops::Range<usize>,
+    pub(crate) first_command: u32,
     pub visible: gfx::Buffer,
     pub commands: gfx::Buffer,
 }
@@ -41,6 +42,8 @@ pub struct IndirectList {
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
     pub ids: DrawInstance,
+    pub velocity: bool,
+    pub source_index: usize,
     pub selection: Option<(u32, u8)>,
     pub center: [f32; 3],
     pub extent: [f32; 3],
@@ -58,7 +61,7 @@ pub(crate) fn capacity(device: &dyn gpu::Device) -> usize {
         .storage_binding_bytes
         .min(device.capabilities().max_buffer_size);
     (bytes.saturating_sub(96) / 64)
-        .min(u64::from(l.workgroups_per_dimension) * 64)
+        .min(u64::from(l.workgroups_per_dimension))
         .min(u64::from(u32::MAX)) as usize
 }
 
@@ -111,16 +114,17 @@ pub(crate) fn encode(
             words(&mut inputs, [x, y, z, 0.].map(f32::to_bits));
             words(
                 &mut inputs,
-                [
-                    c.ids.object_index,
-                    c.ids.material_index,
-                    group as u32,
-                    first_instance,
-                ],
+                [c.ids.object_index, c.ids.material_index, 0, 0],
             );
             let (slot, tier) = c.selection.unwrap_or((u32::MAX, 0));
-            words(&mut inputs, [slot, u32::from(tier), 0, 0]);
+            words(
+                &mut inputs,
+                [slot, u32::from(tier), u32::from(c.velocity) << 31, 0],
+            );
         }
+        let offset = 96 + 64 * group + 40;
+        inputs[offset..offset + 4].copy_from_slice(&first_instance.to_le_bytes());
+        inputs[offset + 4..offset + 8].copy_from_slice(&instance_count.to_le_bytes());
     }
     ensure(
         cursor as usize == candidates.len(),
@@ -140,6 +144,7 @@ pub(crate) fn encode(
         Some(&inputs),
         uploaded,
     )?;
+    pages.track_poses(candidates, 64);
     let visible = pages.get(
         device,
         "InstanceCull.Visible",
@@ -194,12 +199,13 @@ pub(crate) fn encode(
         "InstanceCull",
         &pipeline.raw,
         group,
-        [cursor.div_ceil(64), 1, 1],
+        [batches.len() as u32, 1, 1],
     );
     capture
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));
     Ok(IndirectList {
+        first_command: 0,
         draws: batches.to_vec(),
         cluster: None,
         batches: start..start + batches.len(),

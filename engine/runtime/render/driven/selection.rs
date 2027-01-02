@@ -51,6 +51,8 @@ pub struct Identity {
 struct ViewTemplate {
     view: u64,
     original: Arc<[PbrDrawItem]>,
+    spare: Option<(Arc<[PbrDrawItem]>, Arc<[usize]>)>,
+    delta: Arc<[usize]>,
     offsets: Arc<[usize]>,
     resolved: Arc<[PbrDrawItem]>,
     ranges: Option<Arc<super::ranges::Ranges>>,
@@ -200,7 +202,9 @@ fn supported(o: &PbrDrawItem, pass: &PbrPass, index: &mut ShaderIndex, payload: 
 impl ViewTemplate {
     fn update_poses(&mut self, pass: &PbrPass, moved: &[usize]) {
         self.original = pass.objects.clone();
+        self.delta = Arc::default();
         if self.offsets.is_empty() {
+            self.delta = Arc::from(moved);
             self.resolved = pass.objects.clone();
             self.ranges = pass.ranges.clone();
             return;
@@ -210,8 +214,26 @@ impl ViewTemplate {
         }
         // Direct objects have no static range bounds to invalidate. Keep
         // the tier handles, per-view slots, palette and section membership.
-        let draws = Arc::make_mut(&mut self.resolved);
-        for &i in moved {
+        self.delta = moved
+            .iter()
+            .flat_map(|&i| self.offsets[i]..self.offsets[i + 1])
+            .collect::<Vec<_>>()
+            .into();
+        // Recycle only an unreferenced CPU snapshot. Apply the union with its
+        // previous changes so the published snapshot is never patched in place.
+        let mut indices = moved.to_vec();
+        let mut next = if let Some((mut spare, old)) = self.spare.take()
+            && Arc::get_mut(&mut spare).is_some()
+        {
+            indices.extend_from_slice(&old);
+            indices.sort_unstable();
+            indices.dedup();
+            spare
+        } else {
+            self.resolved.iter().cloned().collect::<Vec<_>>().into()
+        };
+        let draws = Arc::get_mut(&mut next).unwrap();
+        for i in indices {
             let current = &pass.objects[i];
             for draw in &mut draws[self.offsets[i]..self.offsets[i + 1]] {
                 if current.source.payload.is_none() {
@@ -231,6 +253,10 @@ impl ViewTemplate {
                 }
             }
         }
+        self.spare = Some((
+            std::mem::replace(&mut self.resolved, next),
+            Arc::from(moved),
+        ));
     }
 }
 
@@ -271,7 +297,31 @@ fn direct_centers(
     Ok(buffer)
 }
 
+fn decoded_level(bytes: &[u8]) -> u32 {
+    let packed = u32::from_le_bytes(bytes.try_into().unwrap());
+    if packed == HIDDEN {
+        HIDDEN
+    } else {
+        packed & !256
+    }
+}
+
 impl Selection {
+    pub fn share_pose_edits(&self, previous: &Self, cache: &mut GpuResourceCache) {
+        for (current, prior) in self.views.iter().zip(&previous.views) {
+            if !current.delta.is_empty()
+                && current.view == prior.view
+                && let Some(t) = cache.rigid_templates.get_mut(&current.view)
+            {
+                t.validated = Some((
+                    Arc::downgrade(&prior.resolved),
+                    Arc::downgrade(&current.resolved),
+                    current.delta.clone(),
+                ));
+            }
+        }
+    }
+
     fn poll_transfer(&mut self, device: &dyn gpu::Device) -> Result<bool> {
         let Some((keys, request)) = &self.pending else {
             return Ok(true);
@@ -284,8 +334,7 @@ impl Selection {
             "truncated compatibility handoff",
         )?;
         for (&id, row) in keys.iter().zip(bytes.chunks_exact(4)) {
-            self.transferred
-                .insert(id, u32::from_le_bytes(row.try_into().unwrap()));
+            self.transferred.insert(id, decoded_level(row));
         }
         self.pending = None;
         Ok(true)
@@ -347,10 +396,7 @@ impl Selection {
         let submission = device.queue().submit(vec![encoder.finish()])?;
         let bytes = device.read_buffer(&stage, 0..n, submission).await?;
         ensure(bytes.len() as u64 == n, "incomplete LOD handoff")?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
-            .collect())
+        Ok(bytes.chunks_exact(4).map(decoded_level).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,6 +444,9 @@ impl Selection {
             // Keep tier records, material bindings, geometry references and
             // the stable slot mapping even when a direct member moves.
             result.views.clone_from(&previous.views);
+            for old in &mut previous.views {
+                old.spare = None;
+            }
             for ((view, p), moved) in result.views.iter_mut().zip(&frame.pbr_passes).zip(&poses) {
                 view.update_poses(p, moved);
             }
@@ -435,6 +484,8 @@ impl Selection {
             .map(|p| ViewTemplate {
                 view: p.view_key,
                 original: p.objects.clone(),
+                spare: None,
+                delta: Arc::default(),
                 offsets: Arc::default(),
                 resolved: p.objects.clone(),
                 ranges: p.ranges.clone(),

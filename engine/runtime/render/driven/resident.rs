@@ -21,6 +21,7 @@ pub(crate) struct State {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct OrderKey {
+    pub pass_order: u64,
     pub state: State,
     pub geometry: (
         usize,
@@ -54,7 +55,10 @@ impl Order {
             self.keys.extend(items.iter().map(key));
             self.swaps.clear();
             let mut sorted: Vec<_> = (0..items.len()).collect();
-            sorted.sort_by_key(|&i| self.keys[i]);
+            // Equal-depth fragments can still overwrite one another in
+            // GBuffer. Match the stable pass order, including ties. Full
+            // state and geometry control batching, never pointer ordering.
+            sorted.sort_by_key(|&i| self.keys[i].pass_order);
             // Move each old item to its destination using in-place cycles.
             let mut destinations = vec![0; items.len()];
             for (to, from) in sorted.into_iter().enumerate() {
@@ -80,6 +84,7 @@ impl Order {
 fn driven_state_keeps_stencil_and_reuses_only_an_identical_order() {
     let mut order = Order::default();
     let key = |x: &u8| OrderKey {
+        pass_order: u64::from(*x),
         state: State {
             alpha: 0,
             priority: 0,
@@ -97,6 +102,12 @@ fn driven_state_keeps_stencil_and_reuses_only_an_identical_order() {
         assert_eq!(input, [1, 2, 3]);
     }
     assert!(key(&1).state != key(&2).state);
+    let mut ties = [3, 1, 2];
+    assert!(!order.apply(&mut ties, |x| OrderKey {
+        pass_order: 0,
+        ..key(x)
+    }));
+    assert_eq!(ties, [3, 1, 2]);
 }
 
 // Owned by one retired frame slot. A replay always resets arguments and
@@ -122,9 +133,16 @@ impl Kernel {
         }
     }
 }
+enum Recorded {
+    Static { late: bool, kernel: Kernel },
+    Probe(Box<super::hiz::RecordedProbe>),
+}
 #[derive(Default)]
 pub(crate) struct Pages {
-    kernels: Vec<Kernel>,
+    kernels: Vec<Recorded>,
+    late: bool,
+    offsets: Vec<smallvec::SmallVec<[(usize, usize); 2]>>,
+    edits: Vec<(usize, usize, usize)>,
     recording: bool,
     orders: Vec<Order>,
     next_order: usize,
@@ -143,7 +161,10 @@ impl Pages {
     fn run(&mut self, encoder: &mut gpu::CommandEncoder, kernel: Kernel) {
         kernel.encode(encoder);
         if self.recording {
-            self.kernels.push(kernel);
+            self.kernels.push(Recorded::Static {
+                late: self.late,
+                kernel,
+            });
         }
     }
     pub fn reset(
@@ -168,9 +189,72 @@ impl Pages {
             Kernel::Dispatch(label, pipeline.clone(), group, grid),
         );
     }
+    pub(super) fn recording(&self) -> bool {
+        self.recording
+    }
+    pub(super) fn record_probe(&mut self, probe: super::hiz::RecordedProbe) {
+        self.kernels.push(Recorded::Probe(Box::new(probe)));
+    }
+    pub fn late(&mut self, late: bool) {
+        self.late = late;
+    }
     pub fn record(&mut self, enabled: bool) {
+        self.late = false;
         self.kernels.clear();
+        self.offsets.clear();
+        self.edits.clear();
         self.recording = enabled;
+    }
+    pub fn track_poses(&mut self, candidates: &[super::submit::Candidate], stride: usize) {
+        if !self.recording {
+            return;
+        }
+        let page = self.next - 1;
+        for (k, obj) in candidates.iter().enumerate() {
+            if self.offsets.len() <= obj.source_index {
+                self.offsets
+                    .resize_with(obj.source_index + 1, Default::default);
+            }
+            self.offsets[obj.source_index].push((page, 96 + k * stride));
+        }
+    }
+    pub fn patch_pose(
+        &mut self,
+        index: usize,
+        center: [f32; 3],
+        extent: [f32; 3],
+        model: crate::foundation::math::Mat4,
+    ) {
+        let Some(locations) = self.offsets.get(index) else {
+            return;
+        };
+        for &(page, start) in locations {
+            let entry = &mut self.entries[page];
+            let cluster = entry.name == "Cluster.Records";
+            let bytes = &mut entry.bytes;
+            let mut dirty = false;
+            let mut xyz = |word: usize, v: [f32; 3]| {
+                for (k, x) in v.into_iter().enumerate() {
+                    let offset = start + word * 16 + k * 4;
+                    let next = x.to_le_bytes();
+                    if bytes[offset..offset + 4] != next {
+                        bytes[offset..offset + 4].copy_from_slice(&next);
+                        dirty = true;
+                    }
+                }
+            };
+            xyz(0, center);
+            xyz(1, extent);
+            if cluster {
+                for (i, [x, y, z, _]) in model.to_cols_array_2d().into_iter().enumerate() {
+                    xyz(5 + i, [x, y, z]);
+                }
+            }
+            if dirty {
+                self.edits
+                    .push((page, start, start + if cluster { 144 } else { 32 }));
+            }
+        }
     }
     pub fn replay(
         &mut self,
@@ -178,6 +262,8 @@ impl Pages {
         encoder: &mut gpu::CommandEncoder,
         frustum: &crate::render::scene_draw::CullFrustum,
         uploaded: &mut u64,
+        resources: &mut crate::render::draw_resources::DrawResources,
+        mut view: Option<&mut super::hiz::View>,
     ) -> Result<()> {
         ensure(!self.kernels.is_empty(), "missing GPU cull kernels")?;
         let header = frustum
@@ -195,10 +281,41 @@ impl Pages {
                 *uploaded += 96;
             }
         }
+        self.edits.sort_unstable();
+        let mut pending = self.edits.drain(..).peekable();
+        while let Some((page, start, mut end)) = pending.next() {
+            let entry = &self.entries[page];
+            // Collapse adjacent records and the ID padding between them.
+            while let Some((_, _, last)) = pending.next_if(|&(p, s, _)| p == page && s <= end + 32)
+            {
+                end = last;
+            }
+            device.upload_buffer(&entry.buffer, start as u64, &entry.bytes[start..end])?;
+            *uploaded += (end - start) as u64;
+        }
         self.next = self.entries.len();
         self.next_order = self.orders.len();
-        for kernel in &self.kernels {
-            kernel.encode(encoder);
+        for op in &self.kernels {
+            match op {
+                Recorded::Static {
+                    late: false,
+                    kernel,
+                } => kernel.encode(encoder),
+                Recorded::Static { late: true, kernel } => kernel.encode(
+                    view.as_deref_mut()
+                        .and_then(|v| v.later.as_mut())
+                        .ok_or_else(|| {
+                            crate::foundation::Error("missing recheck encoder".into())
+                        })?,
+                ),
+                Recorded::Probe(probe) => probe.replay(
+                    device,
+                    resources,
+                    view.as_deref_mut()
+                        .ok_or_else(|| crate::foundation::Error("missing Hi-Z view".into()))?,
+                    encoder,
+                )?,
+            }
         }
         Ok(())
     }

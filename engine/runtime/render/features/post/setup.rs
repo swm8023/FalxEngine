@@ -10,6 +10,7 @@ pub(crate) fn prepare_view(
     scene: &mut SceneTextures,
     plan: Plan,
     prev_post_state: Option<&ViewPostState>,
+    model_layout: &std::sync::Arc<()>,
 ) -> Result<()> {
     let [w, h] = view.size;
     if let Some(role) = plan.geometry {
@@ -27,6 +28,7 @@ pub(crate) fn prepare_view(
         scene.scene_color_format,
         plan,
         prev_post_state,
+        model_layout,
     )?;
     view.view_proj = prepared.view_proj();
     scene.ssr_history = prepared.ssr_history;
@@ -41,6 +43,7 @@ fn prepare_view_post(
     scene_color_format: gfx::Format,
     plan: Plan,
     prev_post_state: Option<&ViewPostState>,
+    model_layout: &std::sync::Arc<()>,
 ) -> Result<ViewPostPlan> {
     let pass = view.pass;
     let s = &pass.post_process;
@@ -81,6 +84,7 @@ fn prepare_view_post(
         vp,
         jitter: j,
         number,
+        model_layout: model_layout.clone(),
         models: Default::default(),
         model_source: None,
     };
@@ -142,18 +146,21 @@ fn prepare_view_post(
     let geometry = if let Some(role) = plan.geometry {
         if role == VELOCITY {
             next.model_source = Some(pass.objects.clone());
+            // A validated rigid pose edit preserves object order and tier
+            // keys. Keep the index, not the old matrices: model_source is
+            // always the snapshot of the actual submitted frame.
             next.models = if let Some(last) = prev_post_state
-                && last
-                    .model_source
-                    .as_ref()
-                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &pass.objects))
+                && let Some(source) = &last.model_source
+                && (std::sync::Arc::ptr_eq(source, &pass.objects)
+                    || std::sync::Arc::ptr_eq(&last.model_layout, model_layout))
             {
                 last.models.clone()
             } else {
                 std::sync::Arc::new(
                     pass.objects
                         .iter()
-                        .map(|o| ((o.object_key, o.mesh.uid), o.model))
+                        .enumerate()
+                        .map(|(i, o)| (super::model_key(o), i))
                         .collect(),
                 )
             };

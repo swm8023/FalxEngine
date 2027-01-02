@@ -48,6 +48,7 @@ struct BatchSource {
 }
 
 struct ViewObjectRecord {
+    direct: bool,
     cluster_disabled: bool,
     selection: Option<(u32, u8)>,
     rigid_bounds: Option<([f32; 3], [f32; 3])>,
@@ -66,6 +67,25 @@ struct ViewObjectRecord {
     custom_data: [[f32; 4]; 2],
     lightmap_view: gfx::TextureView,
     mesh_sort_id: u32,
+}
+
+fn make_object_data(rec: &ViewObjectRecord, surface_flags: u32) -> ObjectUniformData {
+    ObjectUniformData {
+        model: rec.model,
+        normal_to_world: rec.normal_to_world,
+        previous_model: rec.previous_model,
+        lightmap_uv: rec.lightmap_uv,
+        baked_scale: rec.baked_scale,
+        flags_bits: pack_object_flags(
+            rec.has_previous,
+            rec.standard_vertices,
+            rec.receive_shadow,
+            None,
+        ) | rec.lightmap_flags
+            | surface_flags,
+        excluded_lights: rec.excluded_lights,
+        custom_data: rec.custom_data,
+    }
 }
 
 struct ViewSceneContext {
@@ -110,6 +130,7 @@ struct ResolvedDraw {
     group0_idx: u32,
     mat_group: Option<(gfx::Bindings, u32)>,
     obj_group: (gfx::Bindings, u32),
+    source_index: usize,
     storage_instance: Option<StorageInstance>,
     stencil_ref: Option<u8>,
 }
@@ -120,7 +141,8 @@ pub(crate) mod retained;
 /// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
 #[derive(Default)]
 pub struct FrameRendererLists {
-    template: Option<Arc<[Option<PreparedMesh>]>>,
+    template: Option<super::queue::PoseHistory>,
+    pose_indices: Vec<usize>,
     next_key: Option<retained::Key>,
     retained: Option<retained::Retained>,
     selection_bytes: u64,
@@ -241,6 +263,7 @@ impl FrameRendererLists {
                 p.size == size && !p.models.is_empty() && post::continuous(p.camera, pass.camera)
             });
             if previous
+                && self.template.as_ref().is_some_and(|v| v.revision == 0)
                 && !prev_post
                     .and_then(|p| p.model_source.as_ref())
                     .is_some_and(|s| Arc::ptr_eq(s, &pass.objects))
@@ -248,6 +271,29 @@ impl FrameRendererLists {
                 self.template = None;
             }
             if let Some(mut view) = self.take_scene(pass, primary_frustum, previous) {
+                for &i in &self.pose_indices {
+                    let Some(rec) = view.object_records[i].as_mut() else {
+                        continue;
+                    };
+                    let o = &pass.objects[i];
+                    rec.model = o.model;
+                    rec.normal_to_world = o.normal_to_world;
+                    let old = post::previous_model(prev_post, pass, size, o);
+                    rec.has_previous = old.is_some();
+                    rec.previous_model = old.unwrap_or(o.model);
+                    let (center, extent) =
+                        super::world_bounds(o.model, rec.mesh.aabb_min, rec.mesh.aabb_max);
+                    rec.rigid_bounds = Some((center.to_array(), extent.to_array()));
+                    if let Some(meta) = view.filter_objects[i].as_mut() {
+                        meta.model = o.model;
+                        for sub in &mut meta.submeshes {
+                            let local = (Vec3::from_array(sub.aabb_min)
+                                + Vec3::from_array(sub.aabb_max))
+                                * 0.5;
+                            sub.world_center = o.model.transform_point3(local).to_array();
+                        }
+                    }
+                }
                 view.cull.update_primary(primary_frustum);
                 let captures = planar::Captures::default();
                 let clip_depth = false;
@@ -430,7 +476,7 @@ impl FrameRendererLists {
         let mut filter_objects = vec![None; pass.objects.len()];
         let mut object_records: Vec<Option<ViewObjectRecord>> =
             (0..pass.objects.len()).map(|_| None).collect();
-        let mut mesh_id_map: HashMap<usize, u32> = HashMap::new();
+        let mut mesh_id_map: HashMap<_, u32> = HashMap::new();
         let mut next_mesh_id = 1u32;
 
         for (obj_idx, obj) in pass.objects.iter().enumerate() {
@@ -524,7 +570,10 @@ impl FrameRendererLists {
             // motion vectors when a stationary skin legitimately reuses its buffer.
             let prev_model = post::previous_model(prev_post, pass, size, obj)
                 .filter(|_| !prepared.skin_history_reset);
-            let vb_key = prepared.mesh.vertex_buffer.resource_key();
+            // A pooled VB can hold hundreds of distinct meshes. Use first
+            // occurrence of the logical geometry, never a native handle, so
+            // coplanar ties have the same stable order in every path.
+            let vb_key = obj.mesh.uid;
             let mesh_sort_id = *mesh_id_map.entry(vb_key).or_insert_with(|| {
                 let id = next_mesh_id;
                 next_mesh_id = next_mesh_id.saturating_add(1);
@@ -552,6 +601,7 @@ impl FrameRendererLists {
                 None
             };
             object_records[obj_idx] = Some(ViewObjectRecord {
+                direct: obj.source.cell.is_none(),
                 cluster_disabled: obj.source.cluster_disabled,
                 selection: obj
                     .source
@@ -810,23 +860,6 @@ impl FrameRendererLists {
                     )
             };
 
-        let make_object_data = |rec: &ViewObjectRecord, surface_flags: u32| ObjectUniformData {
-            model: rec.model,
-            normal_to_world: rec.normal_to_world,
-            previous_model: rec.previous_model,
-            lightmap_uv: rec.lightmap_uv,
-            baked_scale: rec.baked_scale,
-            flags_bits: pack_object_flags(
-                rec.has_previous,
-                rec.standard_vertices,
-                rec.receive_shadow,
-                None,
-            ) | rec.lightmap_flags
-                | surface_flags,
-            excluded_lights: rec.excluded_lights,
-            custom_data: rec.custom_data,
-        };
-
         // Pass 1: On-demand PSO resolution + deduplicated MaterialHeap sync + persistent ObjectStorage upsert.
         #[derive(Clone, Copy)]
         struct PreparedDraw<'a> {
@@ -843,7 +876,7 @@ impl FrameRendererLists {
             (Arc<crate::fileloader::material_v2::ResolvedMaterialV2>, u32),
         > = HashMap::new();
         let mut touched_storage_views: HashSet<u64> = HashSet::new();
-        let mut storage_object_slots: HashMap<(u64, u64, Option<u16>), u32> = HashMap::new();
+        let mut storage_object_slots: HashMap<(u64, u64, Option<u32>), u32> = HashMap::new();
         // A depth prepass must not occlude a surface whose color PSO is still pending.
         let mut pending_surfaces = HashSet::new();
 
@@ -865,14 +898,19 @@ impl FrameRendererLists {
             let mut draws = vec![None; matched.refs.len()];
             let mut list_g0_layouts: Vec<(usize, PipelineKey)> = Vec::new();
 
-            for (ref_idx, r) in matched.refs.iter().enumerate() {
-                let Some(rec) = view
-                    .object_records
-                    .get(r.object_index as usize)
-                    .and_then(Option::as_ref)
-                else {
-                    continue;
-                };
+            // Reserve adjacent storage slots for the direct stream. Only
+            // allocation order changes: draws retain ref_idx and pass order.
+            // Scattered poses otherwise require one queue write per mover.
+            // The first frame allocates these slots before it has a replay
+            // key. Waiting for the key strands movers among static slots.
+            let separate = self.capture.report.actual == SubmissionMode::Gpu;
+            let records = matched.refs.iter().enumerate().filter_map(|(ref_idx, r)| {
+                let rec = view.object_records.get(r.object_index as usize)?.as_ref()?;
+                Some((ref_idx, r, rec))
+            });
+            let direct = records.clone().filter(|(_, _, rec)| separate && rec.direct);
+            let other = records.filter(|(_, _, rec)| !separate || !rec.direct);
+            for (ref_idx, r, rec) in direct.chain(other) {
                 let Some(summary) = view.material_summaries.get(&r.material_uid) else {
                     continue;
                 };
@@ -893,6 +931,9 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
+                if rec.model.determinant() < 0. {
+                    pkey.cull = pkey.cull.mirrored();
+                }
                 let receiver_idx = if primary_fwd { r.planar_index } else { None };
                 let mut surface_flags = pack_object_flags(false, false, false, receiver_idx);
                 // Bit 3 is full coverage in passes.wesl, also used by glass.
@@ -1001,9 +1042,21 @@ impl FrameRendererLists {
                 }
                 // One mesh can combine a mirror, glass, and ordinary submeshes.
                 // Distinguish all per-surface flag bits in both storage caches.
-                let variant = (surface_flags != 0).then_some(surface_flags as u16);
+                // Separate candidate meshes: light exclusions, vertex flags and
+                // previous transform validity may differ between levels.
+                let flags = surface_flags
+                    | rec
+                        .selection
+                        .map_or(0, |(_, level)| (1 + u32::from(level)) << 16);
+                let variant = (flags != 0).then_some(flags);
                 let skey = (view.view_key, r.object_key, variant);
                 let object_slot = *storage_object_slots.entry(skey).or_insert_with(|| {
+                    if let Some(slot) = self.retained.as_mut() {
+                        slot.object_variants
+                            .entry(r.object_index as usize)
+                            .or_default()
+                            .push((variant, surface_flags));
+                    }
                     let data = make_object_data(rec, surface_flags);
                     object_storages
                         .get_mut(&view.view_key)
@@ -1037,7 +1090,10 @@ impl FrameRendererLists {
             object_storages
                 .get_mut(view_key)
                 .expect("storage initialized")
-                .flush_pages(device)?;
+                .flush_template(
+                    device,
+                    self.next_key.as_ref().map(retained::Key::pose_owner),
+                )?;
         }
 
         let mut resolved_lists: HashMap<u16, Vec<Option<ResolvedDraw>>> =
@@ -1210,6 +1266,7 @@ impl FrameRendererLists {
                     group0_idx,
                     mat_group,
                     obj_group,
+                    source_index: r.object_index as usize,
                     storage_instance,
                     stencil_ref,
                 });
@@ -1431,7 +1488,7 @@ impl FrameRendererLists {
                             && matches!(r.storage_instance, Some(StorageInstance::Pending(_)))
                     });
                 if !final_only && filter.sort_mode != SortMode::None {
-                    items.sort_unstable_by_key(|item| item.sort_key);
+                    items.sort_by_key(|item| item.sort_key);
                 }
 
                 Ok(CompiledRendererList {
@@ -1483,7 +1540,9 @@ impl FrameRendererLists {
             } else {
                 None
             };
-            let visibility = if probe.as_ref().is_some_and(|p| p.late()) {
+            let late = probe.as_ref().is_some_and(|p| p.late());
+            resources.cull_pages.late(late);
+            let visibility = if late {
                 occlusion.unwrap().later.as_mut().unwrap()
             } else {
                 &mut *visibility
@@ -1497,7 +1556,10 @@ impl FrameRendererLists {
                 direct: Default::default(),
                 indirect: Default::default(),
                 arguments: Vec::new(),
+                compact: Vec::new(),
                 cluster_batches: 0,
+                cluster_pages: 0,
+                instance_pages: 0,
                 node_visits: 0,
                 subtrees_rejected: 0,
                 skipped_nodes: 0,
@@ -1511,8 +1573,8 @@ impl FrameRendererLists {
             };
             let DrawPayload::Indexed(items) = &mut compiled.payload;
             let regroup = can_reorder(culled.kind, &filter) && !items.is_empty();
-            // Do not sort across a non-reorderable draw. Each eligible run
-            // is paged independently so a large list never loses its LOD gate.
+            // A fixed-order draw splits graphics batches but does not have
+            // to end a compute page. Keep both ordering and allocation limits.
             let mut original = std::mem::take(items).into_iter();
             let limit = if mode == SubmissionMode::Gpu {
                 submit::capacity(device)
@@ -1520,7 +1582,36 @@ impl FrameRendererLists {
                 usize::MAX
             };
             let mut storage = false;
-            let mut ordered_index = 0usize;
+            use crate::render::driven::resident::{OrderKey, State};
+            fn find<'a>(resolved: &'a [Option<ResolvedDraw>], d: &DrawItem) -> &'a ResolvedDraw {
+                let DrawBindingMode::Storage { first_instance, .. } = d.binding_mode;
+                resolved[first_instance as usize].as_ref().unwrap()
+            }
+            fn key(resolved: &[Option<ResolvedDraw>], d: &DrawItem) -> State {
+                let rd = find(resolved, d);
+                let b = rd.batch.unwrap();
+                State {
+                    alpha: b.alpha,
+                    priority: b.priority,
+                    group0: d.group0_idx,
+                    pipeline: d.pipeline_idx,
+                    stencil: d.stencil_ref,
+                    material: d.material_group_idx,
+                    object: d.object_group_idx,
+                    cluster_page: rd
+                        .cluster
+                        .as_ref()
+                        .map(|g| g.slice.page.buffer.resource_key()),
+                }
+            }
+            let begin = compiled.indirect.len();
+            let cluster_key = (mode == SubmissionMode::Gpu && regroup && self.clusters.enabled)
+                .then(|| shader_index.compute_key("cluster_cull", &[]).ok())
+                .flatten();
+            let mut pools: Vec<(Option<usize>, Vec<(usize, DrawItem)>)> = Vec::new();
+            let mut page_index = std::collections::HashMap::new();
+            let mut rank = 0;
+            let mut direct_ranks = Vec::new();
             while !original.as_slice().is_empty() {
                 let eligible = |item: &DrawItem| {
                     let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
@@ -1545,28 +1636,6 @@ impl FrameRendererLists {
                     .count();
                 ensure(n > 0, "empty instance page")?;
                 let mut run: Vec<_> = original.by_ref().take(n).collect();
-                use crate::render::driven::resident::{OrderKey, State};
-                let find = |d: &DrawItem| {
-                    let DrawBindingMode::Storage { first_instance, .. } = d.binding_mode;
-                    resolved_draws[first_instance as usize].as_ref().unwrap()
-                };
-                let key = |d: &DrawItem| {
-                    let rd = find(d);
-                    let b = rd.batch.unwrap();
-                    State {
-                        alpha: b.alpha,
-                        priority: b.priority,
-                        group0: d.group0_idx,
-                        pipeline: d.pipeline_idx,
-                        stencil: d.stencil_ref,
-                        material: d.material_group_idx,
-                        object: d.object_group_idx,
-                        cluster_page: rd
-                            .cluster
-                            .as_ref()
-                            .map(|g| g.slice.page.buffer.resource_key()),
-                    }
-                };
                 if ordered {
                     crate::profile_scope!(crate::profiler::MODULE_CPU, "Submit::StateOrder");
                     let hit = resources.cull_pages.reorder(&mut run, |item| {
@@ -1582,7 +1651,8 @@ impl FrameRendererLists {
                             base_vertex,
                         } = &item.geometry;
                         OrderKey {
-                            state: key(item),
+                            pass_order: item.sort_key,
+                            state: key(resolved_draws, item),
                             geometry: (
                                 vertex_buffer.resource_key(),
                                 *offsets,
@@ -1600,152 +1670,54 @@ impl FrameRendererLists {
                 }
 
                 if indirect {
-                    let mut rest = run.into_iter();
-                    while !rest.as_slice().is_empty() {
-                        let first = &rest.as_slice()[0];
-                        let rule = key(first);
-                        let remaining = clusters::remaining_output(&self.capture);
-                        // One compatible state, one geometry, one leaf: there
-                        // is neither a batch nor a BVH subtree to eliminate.
-                        let whole_leaf = self.clusters.prefer_instancing
-                            && find(first).cluster.as_ref().is_some_and(|g| {
-                                g.slice.sections[g.section as usize].len() == 1
-                                    && rest
-                                        .as_slice()
-                                        .iter()
-                                        .skip(1)
-                                        .take_while(|d| key(d) == rule)
-                                        .all(|d| {
-                                            find(d).cluster.as_ref().is_some_and(|other| {
-                                                Arc::ptr_eq(&g.slice, &other.slice)
-                                                    && g.section == other.section
-                                                    && g.base == other.base
-                                            })
-                                        })
-                            });
-                        let eligible = !whole_leaf
-                            && remaining >= 28
-                            && rule.cluster_page.is_some()
-                            && self.clusters.enabled
-                            && shader_index.compute_key("cluster_cull", &[]).is_ok();
-                        let pull = if eligible {
-                            pipeline_cache
-                                .cluster_pipeline(device, shaders, find(first).pkey, &empty_layout)?
-                                .map(|p| (p.raw.clone(), p.layouts[3].clone()))
-                        } else {
-                            None
-                        };
-                        let max = if pull.is_some() {
-                            let lim = device.indirect_limits().unwrap();
-                            (lim.workgroups_per_dimension as usize)
-                                .min(clusters::ITEMS_PER_PAGE)
-                                // 511 binary nodes have at most 256 leaves.
-                                .min(
-                                    (lim.storage_binding_bytes
-                                        .min(device.capabilities().max_buffer_size)
-                                        / (32 + 256 * 16))
-                                        as usize,
-                                )
-                                .min(((remaining - 4) / 16) as usize)
-                                .min(
-                                    lim.storage_binding_bytes
-                                        .min(device.capabilities().max_buffer_size)
-                                        .saturating_sub(96)
-                                        as usize
-                                        / if probe.is_some() { 208 } else { 144 },
-                                )
-                        } else {
-                            usize::MAX
-                        };
-                        let n = rest
+                    // A gap in ranks will prevent merging across other pages
+                    // or order-sensitive direct draws.
+                    let mut source = run.into_iter();
+                    while let Some(first) = source.as_slice().first() {
+                        let state = key(resolved_draws, first);
+                        let count = source
                             .as_slice()
                             .iter()
-                            .take(max)
-                            .take_while(|d| {
-                                if pull.is_some() || whole_leaf {
-                                    key(d) == rule
-                                } else if !self.clusters.enabled {
-                                    true
-                                } else {
-                                    key(d).cluster_page == rule.cluster_page
-                                }
-                            })
+                            .take_while(|d| key(resolved_draws, d) == state)
                             .count();
-                        ensure(n > 0, "empty cluster candidate page")?;
-                        if pull.is_none() {
-                            self.capture.report.instance_only_items += n as u64;
-                        }
-                        let mut run: Vec<_> = rest.by_ref().take(n).collect();
-                        let mut inputs = Vec::new();
-                        let mut candidates = Vec::with_capacity(run.len());
-                        for item in run.iter_mut() {
-                            let DrawBindingMode::Storage { first_instance, .. } =
-                                &mut item.binding_mode;
-                            let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
-                            let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref()
-                            else {
-                                unreachable!()
-                            };
-                            let batch = rd.batch.unwrap();
-                            if pull.is_some() {
-                                inputs.push(rd.cluster.clone().unwrap());
-                            }
-                            *first_instance = candidates.len() as u32;
-                            candidates.push(submit::Candidate {
-                                ids: *ids,
-                                selection: batch.selection,
-                                center: batch.center,
-                                extent: batch.extent,
-                            });
-                        }
-                        coalesce_consecutive_draws(&mut run);
-
-                        let start = ordered_index;
-                        ordered_index += run.len();
-                        if let Some(pulling) = pull {
-                            let key = shader_index.compute_key("cluster_cull", &[])?;
-                            let pipeline =
-                                pipeline_cache.get_or_build_compute(device, shaders, key)?;
-                            compiled.indirect.push(clusters::encode(
-                                device,
-                                visibility,
-                                resources,
-                                pipeline,
-                                pulling,
-                                &culled.frustum,
-                                &candidates,
-                                &inputs,
-                                &run,
-                                start,
-                                &mut self.capture,
-                                pass_index,
-                                self.selected.as_ref(),
-                                self.clusters,
-                                probe.as_ref(),
-                            )?);
-                        } else {
-                            let key = shader_index.compute_key("instance_cull", &[])?;
-                            let pipeline =
-                                pipeline_cache.get_or_build_compute(device, shaders, key)?;
-                            compiled.indirect.push(submit::encode(
-                                device,
-                                visibility,
-                                pipeline,
-                                &culled.frustum,
-                                &candidates,
-                                &run,
-                                start,
-                                &mut self.capture,
-                                pass_index,
-                                self.selected.as_ref(),
-                                resources,
-                                probe.as_ref(),
-                            )?);
-                        }
+                        let ordinary = self.clusters.prefer_instancing
+                            && find(resolved_draws, first)
+                                .cluster
+                                .as_ref()
+                                .is_some_and(|g| {
+                                    g.slice.sections[g.section as usize].len() == 1
+                                        && source.as_slice()[1..count].iter().all(|d| {
+                                            find(resolved_draws, d).cluster.as_ref().is_some_and(
+                                                |other| {
+                                                    Arc::ptr_eq(&g.slice, &other.slice)
+                                                        && g.section == other.section
+                                                        && g.base == other.base
+                                                },
+                                            )
+                                        })
+                                });
+                        let page = state
+                            .cluster_page
+                            .filter(|_| !ordinary && cluster_key.is_some());
+                        let idx = *page_index.entry(page).or_insert_with(|| {
+                            pools.push((page, Vec::new()));
+                            pools.len() - 1
+                        });
+                        pools[idx].1.extend(
+                            source
+                                .by_ref()
+                                .take(count)
+                                .enumerate()
+                                .map(|(i, item)| (rank + i, item)),
+                        );
+                        rank += count;
                     }
                     continue;
                 } else {
                     if report.supplementary {
+                        // Direct draws belong to the initial pass only. Keep
+                        // the ordering boundary even when skipping them.
+                        rank += 1;
                         continue;
                     }
                     let mut list_has_storage = false;
@@ -1775,8 +1747,235 @@ impl FrameRendererLists {
                         report.direct.record(index_count, instance_count);
                     }
                 }
-                ordered_index += run.len();
+                if mode == SubmissionMode::Gpu && regroup {
+                    direct_ranks.extend(rank..rank + run.len());
+                    rank += run.len();
+                }
                 items.extend(run);
+            }
+            // Compute the pooled pages first, then restore graphics order.
+            for (page, items) in pools {
+                let mut rest = items.into_iter();
+                while !rest.as_slice().is_empty() {
+                    let first = &rest.as_slice()[0].1;
+                    let remaining = clusters::remaining_output(&self.capture);
+                    let eligible = page.is_some() && remaining >= 28;
+                    let pull = if eligible {
+                        pipeline_cache
+                            .cluster_pipeline(
+                                device,
+                                shaders,
+                                find(resolved_draws, first).pkey,
+                                &empty_layout,
+                            )?
+                            .map(|p| (p.raw.clone(), p.layouts[3].clone()))
+                    } else {
+                        None
+                    };
+                    let max = if pull.is_some() {
+                        let lim = device.indirect_limits().unwrap();
+                        (lim.workgroups_per_dimension as usize)
+                            .min(clusters::ITEMS_PER_PAGE)
+                            // 511 binary nodes have at most 256 leaves.
+                            .min(
+                                (lim.storage_binding_bytes
+                                    .min(device.capabilities().max_buffer_size)
+                                    / (32 + 256 * 16)) as usize,
+                            )
+                            .min(((remaining - 4) / 16) as usize)
+                            .min(
+                                lim.storage_binding_bytes
+                                    .min(device.capabilities().max_buffer_size)
+                                    .saturating_sub(96) as usize
+                                    / if probe.is_some() { 208 } else { 144 },
+                            )
+                    } else {
+                        usize::MAX
+                    };
+                    // A compute page may serve multiple Ordered draws. Only pool
+                    // candidates that share a geometry buffer. Never merge a
+                    // graphics state or cross an unrepresentable pass.
+                    let mut states = Vec::new();
+                    let n = if let Some((first_pipe, first_layout)) = pull.as_ref() {
+                        let mut length = 0;
+                        let items = rest.as_slice();
+                        while length < items.len().min(max) {
+                            let (rank, head) = &items[length];
+                            let state = key(resolved_draws, head);
+                            let (pipeline, layout) = if length == 0 {
+                                (first_pipe.clone(), first_layout.clone())
+                            } else {
+                                let Some(p) = pipeline_cache.cluster_pipeline(
+                                    device,
+                                    shaders,
+                                    find(resolved_draws, head).pkey,
+                                    &empty_layout,
+                                )?
+                                else {
+                                    break;
+                                };
+                                (p.raw.clone(), p.layouts[3].clone())
+                            };
+                            let count = items[length..]
+                                .iter()
+                                .take(max - length)
+                                .enumerate()
+                                .take_while(|(i, (order, d))| {
+                                    *order == rank + *i && key(resolved_draws, d) == state
+                                })
+                                .count();
+                            states.push((length..length + count, pipeline, layout));
+                            length += count;
+                        }
+                        length
+                    } else {
+                        // If only this state lacks a pulling pipeline,
+                        // leave later states eligible on the same page.
+                        if eligible {
+                            let state = key(resolved_draws, first);
+                            rest.as_slice()
+                                .iter()
+                                .take(limit)
+                                .take_while(|(_, d)| key(resolved_draws, d) == state)
+                                .count()
+                        } else {
+                            rest.as_slice().len().min(limit)
+                        }
+                    };
+                    ensure(n > 0, "empty cluster candidate page")?;
+                    if pull.is_none() {
+                        report.instance_pages += 1;
+                        self.capture.report.instance_only_items += n as u64;
+                    }
+                    let (ranks, mut run): (Vec<_>, Vec<_>) = rest.by_ref().take(n).unzip();
+                    let mut inputs = Vec::new();
+                    let mut candidates = Vec::with_capacity(run.len());
+                    for item in run.iter_mut() {
+                        let DrawBindingMode::Storage { first_instance, .. } =
+                            &mut item.binding_mode;
+                        let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
+                        let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref()
+                        else {
+                            unreachable!()
+                        };
+                        let batch = rd.batch.unwrap();
+                        if pull.is_some() {
+                            inputs.push(rd.cluster.clone().unwrap());
+                        }
+                        *first_instance = candidates.len() as u32;
+                        candidates.push(submit::Candidate {
+                            ids: *ids,
+                            source_index: rd.source_index,
+                            velocity: filter.pass_tag == PassTag::Velocity,
+                            selection: batch.selection,
+                            center: batch.center,
+                            extent: batch.extent,
+                        });
+                    }
+                    let mut graphics = Vec::new();
+                    if pull.is_some() {
+                        let mut joined = Vec::with_capacity(run.len());
+                        let mut source = run.into_iter();
+                        for (items, pipeline, layout) in states {
+                            let mut part: Vec<_> = source.by_ref().take(items.len()).collect();
+                            coalesce_consecutive_draws(&mut part);
+                            let start = joined.len();
+                            joined.extend(part);
+                            graphics.push(clusters::Batch {
+                                draws: start..joined.len(),
+                                pipeline,
+                                layout,
+                            });
+                        }
+                        run = joined;
+                    } else {
+                        // A gap in ranks means other pages will draw in
+                        // between. Don't merge those instances.
+                        let mut merged = Vec::with_capacity(run.len());
+                        let mut offset = 0;
+                        let mut source = run.into_iter();
+                        while offset < ranks.len() {
+                            let mut count = 1;
+                            while offset + count < ranks.len()
+                                && ranks[offset + count] == ranks[offset] + count
+                            {
+                                count += 1;
+                            }
+                            let mut part: Vec<_> = source.by_ref().take(count).collect();
+                            coalesce_consecutive_draws(&mut part);
+                            merged.extend(part);
+                            offset += count;
+                        }
+                        run = merged;
+                    }
+
+                    let start = 0;
+                    let original_rank = |draw: &DrawItem| {
+                        let DrawBindingMode::Storage { first_instance, .. } = draw.binding_mode;
+                        ranks[first_instance as usize]
+                    };
+                    if pull.is_some() {
+                        let key = shader_index.compute_key("cluster_cull", &[])?;
+                        let pipeline = pipeline_cache.get_or_build_compute(device, shaders, key)?;
+                        let groups = clusters::encode(
+                            device,
+                            visibility,
+                            resources,
+                            pipeline,
+                            &graphics,
+                            &culled.frustum,
+                            &candidates,
+                            &inputs,
+                            &run,
+                            start,
+                            &mut self.capture,
+                            pass_index,
+                            self.selected.as_ref(),
+                            self.clusters,
+                            probe.as_ref(),
+                        )?;
+                        for mut list in groups {
+                            list.batches.start = original_rank(&list.draws[0]);
+                            compiled.indirect.push(list);
+                        }
+                    } else {
+                        let key = shader_index.compute_key("instance_cull", &[])?;
+                        let pipeline = pipeline_cache.get_or_build_compute(device, shaders, key)?;
+                        let list = submit::encode(
+                            device,
+                            visibility,
+                            pipeline,
+                            &culled.frustum,
+                            &candidates,
+                            &run,
+                            start,
+                            &mut self.capture,
+                            pass_index,
+                            self.selected.as_ref(),
+                            resources,
+                            probe.as_ref(),
+                        )?;
+                        for (cmd, draw) in list.draws.into_iter().enumerate() {
+                            let rank = original_rank(&draw);
+                            compiled.indirect.push(submit::IndirectList {
+                                batches: rank..rank + 1,
+                                draws: vec![draw],
+                                first_command: cmd as u32,
+                                cluster: None,
+                                commands: list.commands.clone(),
+                                visible: list.visible.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            let pages = &mut compiled.indirect[begin..];
+            pages.sort_unstable_by_key(|p| p.batches.start);
+            let mut preceding = 0;
+            for list in pages {
+                let start = preceding + direct_ranks.partition_point(|&r| r < list.batches.start);
+                list.batches = start..start + list.draws.len();
+                preceding += list.draws.len();
             }
             report.direct_items = items.len();
             if storage {

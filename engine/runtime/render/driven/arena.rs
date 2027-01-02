@@ -94,7 +94,15 @@ impl Arena {
         let (page, base) = if let Some(pair) = alloc {
             pair
         } else {
-            let cap = (8 * 1024 * 1024).min(limit as u32).max(size);
+            // A bound geometry buffer is also a culling dispatch boundary.
+            // Grow only after smaller pages fill. Keep the initial 8 MiB and
+            // mobile granularity; a large desktop scene amortizes page setup.
+            let page_mib = if cfg!(windows) {
+                8u32 << self.0.len().min(2)
+            } else {
+                8
+            };
+            let cap = (page_mib * 1024 * 1024).min(limit as u32).max(size);
             let buffer = device.labeled_buffer(
                 "Hybrid.Geometry",
                 cap as u64,
@@ -141,8 +149,23 @@ impl Arena {
         } else {
             nodes + extra.len() as u32 / 4
         };
-        for t in &tree.original {
-            extra.extend(t.to_le_bytes());
+        if !tree.original.is_empty() {
+            // One word per triangle, same cost as the cooked permutation.
+            // Partial scatter can now retain the source order of depth ties.
+            let mut leaf = vec![0u32; tree.original.len()];
+            for (id, node) in tree
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.index_count != 0)
+            {
+                let first = node.first_index as usize / 3;
+                let end = first + node.index_count as usize / 3;
+                for &old in &tree.original[first..end] {
+                    leaf[old as usize] = id as u32 - sections[node.section as usize].start;
+                }
+            }
+            extra.extend(leaf.into_iter().flat_map(u32::to_le_bytes));
         }
         let slice = Arc::new(Slice {
             page,

@@ -143,11 +143,34 @@ fn profile(
     }
 }
 
+fn verify_submission(
+    renderer: &PbrRenderer,
+    device: &WgpuDevice,
+    key: u64,
+    mode: SubmissionMode,
+    cluster: bool,
+) {
+    let report = block_on(renderer.submission_report(device)).unwrap();
+    assert_eq!(report.actual, mode);
+    assert_eq!(report.fallback, None);
+    if mode == SubmissionMode::Gpu {
+        assert_eq!(report.capacity_fallbacks, 0);
+        assert!(report.passes.iter().any(|p| p.view_key == key
+            && matches!(
+                p.view,
+                falx_runtime::render::scene_draw::CullViewKind::Primary
+            )
+            && p.indirect.nonempty > 0
+            && (!cluster || p.cluster_batches > 0)));
+    }
+}
+
 struct Trace {
     color: Vec<u8>,
     base: Vec<u8>,
     depth: Vec<u8>,
     atlas: Vec<u8>,
+    hot: usize,
 }
 
 fn snapshot(
@@ -180,8 +203,28 @@ fn snapshot(
         block_on(device.read_rgba(renderer.output(target).unwrap())).unwrap()
     };
     let color = render(&mut renderer, 3);
+    let repeated = render(&mut renderer, 1);
+    let compare = |stage: &str, x: &[u8], y: &[u8]| {
+        let n = x
+            .chunks_exact(4)
+            .zip(y.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+            .count();
+        println!("REPEAT {mode:?} cluster={cluster} hiz={hiz} {stage} pixels_gt1={n}");
+        n
+    };
+    let mut hot = compare("lit", &color, &repeated);
     renderer.set_debug_view_mode(falx_runtime::render::DebugViewMode::BaseColor);
     let base = render(&mut renderer, 3);
+    let repeated = render(&mut renderer, 1);
+    hot += compare("base", &base, &repeated);
+    verify_submission(
+        &renderer,
+        device,
+        frame.pbr_passes[0].view_key,
+        mode,
+        cluster,
+    );
     let (depth, atlas) =
         block_on(renderer.submitted_depth_samples(device, frame.pbr_passes[0].view_key))
             .unwrap()
@@ -191,12 +234,13 @@ fn snapshot(
         base,
         depth,
         atlas,
+        hot,
     }
 }
 
 // Geometric candidates at a pixel centre. Do not infer the depth-test winner
 // from CPU float math: mask discard, derivatives and hardware rounding differ.
-fn candidates(frame: &Frame, index: usize) {
+fn candidates(frame: &Frame, index: usize, depth: f32) {
     use falx_runtime::foundation::math::Vec3;
     let pass = &frame.pbr_passes[0];
     let (w, h) = (pass.target.width as usize, pass.target.height as usize);
@@ -217,7 +261,9 @@ fn candidates(frame: &Frame, index: usize) {
             .iter()
             .map(|v| {
                 let clip = matrix * Vec3::from_array(v.position).extend(1.);
-                clip.truncate() / clip.w
+                // Solve for homogeneous barycentrics before division. A back-facing
+                // vertex with negative w must not invert a triangle over the camera.
+                clip - falx_runtime::foundation::math::Vec4::new(x, y, 0., 0.) * clip.w
             })
             .collect();
         for (section, sub) in mesh.submeshes.iter().enumerate() {
@@ -231,10 +277,14 @@ fn candidates(frame: &Frame, index: usize) {
                 let e = b - a;
                 let f = c - a;
                 let d = e.x * f.y - e.y * f.x;
-                let s = ((x - a.x) * f.y - (y - a.y) * f.x) / d;
-                let t = ((y - a.y) * e.x - (x - a.x) * e.y) / d;
+                let s = (a.y * f.x - a.x * f.y) / d;
+                let t = (a.x * e.y - a.y * e.x) / d;
                 if s >= 0. && t >= 0. && s + t <= 1. {
-                    let z = a.z + s * e.z + t * f.z;
+                    let w = a.w + s * e.w + t * f.w;
+                    if w <= 0. {
+                        continue;
+                    }
+                    let z = (a.z + s * e.z + t * f.z) / w;
                     if !(0.0..=1.0).contains(&z) {
                         continue;
                     }
@@ -255,12 +305,12 @@ fn candidates(frame: &Frame, index: usize) {
             }
         }
     }
-    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.sort_by(|a, b| (a.0 - depth).abs().total_cmp(&(b.0 - depth).abs()));
     hits.truncate(4);
     println!("TRIANGLE ({},{}) {hits:?}", index % w, index / w);
 }
 
-fn difference(tag: &str, a: &Trace, b: &Trace, frame: &Frame, locate: bool) {
+fn difference(tag: &str, a: &Trace, b: &Trace, frame: &Frame, locate: bool) -> usize {
     let mismatch = |l: &[u8], r: &[u8]| {
         assert_eq!(l.len(), r.len());
         l.chunks_exact(4)
@@ -317,9 +367,14 @@ fn difference(tag: &str, a: &Trace, b: &Trace, frame: &Frame, locate: bool) {
     }
     if locate {
         for &i in base.iter().take(3) {
-            candidates(frame, i)
+            candidates(
+                frame,
+                i,
+                f32::from_le_bytes(a.depth[4 * i..4 * i + 4].try_into().unwrap()),
+            )
         }
     }
+    lit.len() + base.len() + usize::from(a.depth != b.depth) + usize::from(a.atlas != b.atlas)
 }
 
 fn frozen_image(
@@ -349,6 +404,13 @@ fn frozen_image(
         assert!(renderer.draw(device, shaders, &copy).unwrap());
         drain(device);
     }
+    verify_submission(
+        &renderer,
+        device,
+        frame.pbr_passes[0].view_key,
+        mode,
+        clusters,
+    );
     block_on(device.read_rgba(renderer.output(target).unwrap())).unwrap()
 }
 
@@ -453,7 +515,61 @@ fn tour(
     trace
 }
 
-fn compare(target: Target, project: &str, scratch: &Path) {
+// Compare world builds before attributing any live-frame differences to
+// culling. Ignore renderer-specific payloads and native resource addresses.
+fn fingerprint(frame: &Frame, mode: SubmissionMode, step: usize) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |s: &str| {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
+    let p = &frame.pbr_passes[0];
+    let mut items = p
+        .objects
+        .iter()
+        .map(|o| {
+            hash(&format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                o.mesh.uid,
+                o.materials
+                    .iter()
+                    .map(|m| m.map(|m| m.uid))
+                    .collect::<Vec<_>>(),
+                o.lightmap,
+                o.model,
+                o.normal_to_world,
+                o.custom_data,
+                o.reflection_plane,
+                o.render_layer_mask
+            ))
+        })
+        .collect::<Vec<_>>();
+    let order = hash(&format!("{items:?}"));
+    items.sort_unstable();
+    let values = hash(&format!("{items:?}"));
+    let ids = hash(&format!(
+        "{:?}",
+        p.objects.iter().map(|o| o.object_key).collect::<Vec<_>>()
+    ));
+    let lights = hash(&format!(
+        "{:?}",
+        p.lights
+            .iter()
+            .map(|l| (l.model, l.data))
+            .collect::<Vec<_>>()
+    ));
+    let view = hash(&format!(
+        "{:?} {:?} {:?} {:?} {:?} {:?}",
+        p.camera, p.environment, p.exposure, p.baked_light_occlusion, p.dt, frame.number
+    ));
+    println!(
+        "INPUT {mode:?} step={step} objects={} values={values:x} order={order:x} ids={ids:x} lights={lights:x} view={view:x}",
+        items.len()
+    );
+}
+
+fn compare(target: Target, project: &str, scratch: &Path, repeat_only: bool) {
     let root = scratch.join("projects").join(project);
     let source = project_assets::open_disk_project(&root).unwrap();
     let shaders_root = scratch.join(format!("{target:?}"));
@@ -490,6 +606,7 @@ fn compare(target: Target, project: &str, scratch: &Path) {
         "DRIVEN project={project} backend={target:?} adapter={} source={entry} viewport=1280x720 lighting=deferred post=off",
         device.adapter_name()
     );
+    let mut failures = 0;
     let mut expected: Option<Vec<u8>> = None;
     let mut reference_tour = None;
     let mut primary = None;
@@ -526,10 +643,15 @@ fn compare(target: Target, project: &str, scratch: &Path) {
             continue;
         }
         let mut key = (0, TargetId(0));
+        let mut accepted_seconds = 0f64;
         for i in 0..12 {
             let frame = fixed_frame(&mut app);
             let p = &frame.pbr_passes[0];
             key = (p.view_key, p.target.id);
+            accepted_seconds += f64::from(p.dt);
+            if i == 0 || i == 11 {
+                fingerprint(&frame, mode, i);
+            }
             if i == 11 && mode == Legacy {
                 frozen = Some(frame.clone());
             }
@@ -537,6 +659,10 @@ fn compare(target: Target, project: &str, scratch: &Path) {
         }
         drain(&device);
         let report = block_on(renderer.submission_report(&device)).unwrap();
+        assert_eq!(
+            report.animation_seconds, accepted_seconds,
+            "retries advanced shader time"
+        );
         let main = report.main_shading(key.0);
         assert!(main.triangles > 0);
         assert_eq!(mode, report.actual);
@@ -550,6 +676,16 @@ fn compare(target: Target, project: &str, scratch: &Path) {
             .collect::<Vec<_>>();
         let mismatches = delta.iter().filter(|x| **x > 1).count();
         let max = delta.iter().copied().max().unwrap();
+        failures += mismatches;
+        let (mut cluster_pages, mut instance_pages) = (0, 0);
+        for p in &report.passes {
+            cluster_pages += p.cluster_pages;
+            instance_pages += p.instance_pages;
+        }
+        println!(
+            "DRIVEN_CULL {project} {target:?} {mode:?} cluster_pages={cluster_pages} instance_pages={instance_pages} dispatches={}",
+            3 * cluster_pages + instance_pages
+        );
         let clusters: u32 = report.passes.iter().map(|p| p.cluster_batches).sum();
         println!(
             "DRIVEN {project} {target:?} {mode:?} main={main:?} clusters_all={clusters} visibility_upload={} fallback={} asset_vram={:?} delta_gt1={mismatches} max={max}",
@@ -562,6 +698,7 @@ fn compare(target: Target, project: &str, scratch: &Path) {
         }
         if mode == Gpu {
             assert_ne!(clusters, 0);
+            verify_submission(&renderer, &device, key.0, mode, true);
             assert!(report.cluster_output_bytes <= 64 * 1024 * 1024);
         }
         println!(
@@ -581,6 +718,18 @@ fn compare(target: Target, project: &str, scratch: &Path) {
                 p.skipped_nodes,
                 p.tested_leaves
             );
+        }
+        if repeat_only {
+            // A single immutable renderer input isolates driver/asset problems
+            // without claiming that the A/B/C acceptance suite was exercised.
+            let frame = frozen.as_ref().unwrap();
+            drop(renderer);
+            let a = snapshot(&mut device, shaders, frame, Legacy, false, false);
+            let b = snapshot(&mut device, shaders, frame, Legacy, false, false);
+            let tag = format!("{project} {target:?} A/A");
+            let n = difference(&tag, &a, &b, frame, true);
+            assert_eq!(a.hot + b.hot + n, 0, "legacy repeatability failure");
+            return;
         }
         if smoke {
             continue;
@@ -660,7 +809,7 @@ fn compare(target: Target, project: &str, scratch: &Path) {
             };
             let sample = read();
             if let Some(a) = &reference {
-                difference(
+                failures += difference(
                     &format!("{project} {target:?} A/{tag}"),
                     a,
                     &sample,
@@ -669,7 +818,8 @@ fn compare(target: Target, project: &str, scratch: &Path) {
                 );
             }
             let repeat = read();
-            difference(
+            failures += sample.hot + repeat.hot;
+            failures += difference(
                 &format!("{project} {target:?} {tag}/{tag}"),
                 &sample,
                 &repeat,
@@ -680,6 +830,7 @@ fn compare(target: Target, project: &str, scratch: &Path) {
                 reference = Some(sample)
             }
         }
+        assert_eq!(failures, 0, "image, depth or repeatability failure");
         return;
     }
     for debug in [false, true] {
@@ -712,6 +863,7 @@ fn compare(target: Target, project: &str, scratch: &Path) {
                 .zip(reference.chunks_exact(4))
                 .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 1))
                 .count();
+            failures += affected;
             println!(
                 "DRIVEN_FROZEN {project} {target:?} {mode:?} cluster={cluster} albedo={debug} pixels_gt1={affected} gt1={} gt8={} gt32={} max={}",
                 delta[2..].iter().sum::<usize>(),
@@ -721,6 +873,10 @@ fn compare(target: Target, project: &str, scratch: &Path) {
             );
         }
     }
+    assert_eq!(
+        failures, 0,
+        "strict scene or frozen image comparison failed"
+    );
 }
 #[test]
 #[ignore = "requires isolated local project copies and Windows GPU"]
@@ -736,9 +892,27 @@ fn project() {
             if std::env::var("FALX_VERIFY_BACKEND").is_ok_and(|p| p != format!("{target:?}")) {
                 continue;
             }
-            compare(target, project, &scratch);
+            compare(target, project, &scratch, false);
             runs += 1;
         }
     }
     assert!(runs > 0, "no matching project or backend");
+}
+
+#[test]
+#[ignore = "isolate intra-path pixel drift on one frozen real-world input"]
+fn legacy_repeatability() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../build/verification/gpu-driven-render-v1");
+    let project = std::env::var("FALX_VERIFY_PROJECT").unwrap();
+    assert!(matches!(
+        project.as_str(),
+        "college-office" | "after-the-rain"
+    ));
+    let target = match std::env::var("FALX_VERIFY_BACKEND").unwrap().as_str() {
+        "Vulkan" => Target::Vulkan,
+        "Dx12" => Target::Dx12,
+        _ => panic!("unknown backend"),
+    };
+    compare(target, &project, &scratch, true);
 }

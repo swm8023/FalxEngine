@@ -416,15 +416,17 @@ fn {vs_entry}(
     @location(4) uv1: vec2<f32>,
     @location(5) color: vec4<f32>,
     @location(6) extra: vec4<f32>,
-    @location(7) draw_ids: vec2<u32>,{extra_vs_input}
+    @location(7) packed_ids: vec2<u32>,{extra_vs_input}
 ) -> FalxVelocityVarying {{
-    let obj = objects[draw_ids.x];
+    let slot = packed_ids.x & 0x7fffffffu;
+    let draw_ids = vec2<u32>(slot, packed_ids.y);
+    let obj = objects[slot];
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
 {vertex_hook_call}{prev_hook}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
     let old_c = geometry.previous_vp * vec4<f32>(prev_world_pos, 1.0);
-    return FalxVelocityVarying(now_c, now_c, old_c, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxVelocityVarying(now_c, now_c, select(old_c, vec4<f32>(0.0), slot != packed_ids.x), world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment

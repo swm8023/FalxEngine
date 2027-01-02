@@ -18,12 +18,14 @@ pub(crate) fn profile(
     frame: &mut Frame,
     renderer: &mut PbrRenderer,
     label: &str,
+    tick: impl Fn(&mut Frame),
 ) {
     profiler::hud_reset();
     profiler::start_session(profiler::CAT_CPU | profiler::CAT_GPU);
     let first = frame.number + 1;
     for _ in 0..8 {
         frame.number += 1;
+        tick(frame);
         let wait = Instant::now();
         while !renderer.draw(device, shaders, frame).unwrap() {
             assert!(wait.elapsed().as_secs() < 60);
@@ -81,7 +83,7 @@ pub(crate) fn profile(
     for ((gpu, id), mut series) in buckets {
         let Some(name) = names.get(&id) else { continue };
         if !gpu
-            && !["RHI::", "Submit::", "ViewCull::"]
+            && !["RHI::", "Submit::", "ViewCull::", "ViewPrepare::"]
                 .iter()
                 .any(|p| name.starts_with(*p))
         {

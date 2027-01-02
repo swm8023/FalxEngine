@@ -274,6 +274,24 @@ pub enum CullMode {
     None,
     Back,
     Front,
+    /// Mirrored transforms need a reversed front face, including the shader
+    /// front_facing input when culling both faces is disabled.
+    NoneCw,
+    BackCw,
+    FrontCw,
+}
+
+impl CullMode {
+    pub(crate) fn mirrored(self) -> Self {
+        match self {
+            Self::None => Self::NoneCw,
+            Self::NoneCw => Self::None,
+            Self::Back => Self::BackCw,
+            Self::BackCw => Self::Back,
+            Self::Front => Self::FrontCw,
+            Self::FrontCw => Self::Front,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

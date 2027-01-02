@@ -41,6 +41,8 @@ impl MaterialSummary {
 /// A mesh handle or material version change invalidates all affected summaries.
 /// Retain only camera-independent rigid data, never a skin job or view uniform.
 pub(crate) struct RigidTemplate {
+    pub(crate) validated: Option<ValidatedPoses>,
+    poses: PoseHistory,
     source: Arc<[crate::render::pbr::PbrDrawItem]>,
     versions: crate::scene::assets::BindingCursor,
     signature: Option<[u8; 32]>,
@@ -54,10 +56,60 @@ pub(crate) struct RigidTemplate {
     models: u8,
 }
 
+pub(crate) type ValidatedPoses = (
+    std::sync::Weak<[crate::render::pbr::PbrDrawItem]>,
+    std::sync::Weak<[crate::render::pbr::PbrDrawItem]>,
+    Arc<[usize]>,
+);
+
+/// Retain edits for the native in-flight slots. An older skipped slot
+/// falls back to a fresh recording if any revision is unavailable.
+#[derive(Default, Clone)]
+pub(crate) struct PoseHistory {
+    pub token: Arc<()>,
+    pub revision: u64,
+    edits: std::collections::VecDeque<Arc<[usize]>>,
+}
+impl PoseHistory {
+    fn push(&mut self, items: Arc<[usize]>) {
+        if items.is_empty() && self.edits.back().is_none_or(|p| p.is_empty()) {
+            return;
+        }
+        self.revision += 1;
+        self.edits.push_back(items);
+        if self.edits.len() > crate::rhi::gpu::MAX_ACTIVE_FRAMES + 1 {
+            self.edits.pop_front();
+        }
+    }
+    pub fn changes(&self, prior: &Self, velocity: bool) -> Option<Vec<usize>> {
+        if !Arc::ptr_eq(&self.token, &prior.token) {
+            return None;
+        }
+        let count = self.revision.checked_sub(prior.revision)? as usize;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let need = count + usize::from(velocity && prior.revision != 0);
+        if need > self.edits.len() {
+            return None;
+        }
+        let mut changed: Vec<_> = self
+            .edits
+            .iter()
+            .rev()
+            .take(need)
+            .flat_map(|e| e.iter().copied())
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        Some(changed)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ViewQueue {
     pub template_hit: bool,
-    pub pose_changed: bool,
+    pub poses: PoseHistory,
     pub lighting: LightingPath,
     pub forward_only: HashSet<AssetUid>,
     /// Slots of the frame's shared deformation jobs consumed by this view.
@@ -265,40 +317,61 @@ impl FrameQueue {
             }
             let mut versions = crate::scene::assets::BindingCursor::default();
             pass.assets.binding_changes(&mut versions, |_, _| {});
-            let template = cache.rigid_templates.get_mut(&pass.view_key).filter(|t| {
-                reuse
-                    && t.layers == pass.view_layers.shadow
-                    && t.lighting == view.lighting
-                    && t.signature == shader_index.signature()
-                    && t.versions == versions
-            }).and_then(|t| {
-                if !Arc::ptr_eq(&t.source, &pass.objects) {
-                    let changed = crate::render::pbr::direct_pose_changes(&t.source, &pass.objects)?;
-                    // Caster signatures include the pose. Rebuild them on
-                    // movement instead of reusing an old Atlas decision.
-                    if changed.iter().any(|&i| pass.objects[i].cast_shadow) {
-                        return None;
-                    }
-                    if !changed.is_empty() {
-                        view.pose_changed = true;
-                        // Use a distinct Arc even when an old frame slot is
-                        // retained: its recorded kernels still hold old bounds.
-                        let meshes = Arc::make_mut(&mut t.meshes);
-                        for i in changed {
-                            if let Some(m) = &mut meshes[i] {
-                                let item = &pass.objects[i];
-                                (m.world_center, m.world_extent) = if item.bounds_valid {
-                                    (item.world_center.into(), item.world_extent.into())
-                                } else {
-                                    super::world_bounds(item.model, m.mesh.aabb_min, m.mesh.aabb_max)
-                                };
+            let template = cache
+                .rigid_templates
+                .get_mut(&pass.view_key)
+                .filter(|t| {
+                    reuse
+                        && t.layers == pass.view_layers.shadow
+                        && t.lighting == view.lighting
+                        && t.signature == shader_index.signature()
+                        && t.versions == versions
+                })
+                .and_then(|t| {
+                    let mut edits: Arc<[usize]> = Arc::default();
+                    if !Arc::ptr_eq(&t.source, &pass.objects) {
+                        let changed = if let Some((from, to, delta)) = t.validated.take()
+                            && std::ptr::eq(from.as_ptr(), Arc::as_ptr(&t.source))
+                            && std::ptr::eq(to.as_ptr(), Arc::as_ptr(&pass.objects))
+                        {
+                            delta
+                        } else {
+                            crate::render::pbr::direct_pose_changes(&t.source, &pass.objects)?
+                                .into()
+                        };
+                        // Caster signatures include the pose. Rebuild them on
+                        // movement instead of reusing an old Atlas decision.
+                        if changed.iter().any(|&i| {
+                            pass.objects[i].cast_shadow
+                                || (t.source[i].model.determinant() < 0.)
+                                    != (pass.objects[i].model.determinant() < 0.)
+                        }) {
+                            return None;
+                        }
+                        if !changed.is_empty() {
+                            edits = changed.clone();
+                            let meshes = Arc::make_mut(&mut t.meshes);
+                            for &i in changed.iter() {
+                                if let Some(m) = &mut meshes[i] {
+                                    let item = &pass.objects[i];
+                                    (m.world_center, m.world_extent) = if item.bounds_valid {
+                                        (item.world_center.into(), item.world_extent.into())
+                                    } else {
+                                        super::world_bounds(
+                                            item.model,
+                                            m.mesh.aabb_min,
+                                            m.mesh.aabb_max,
+                                        )
+                                    };
+                                }
                             }
                         }
+                        t.source = pass.objects.clone();
                     }
-                    t.source = pass.objects.clone();
-                }
-                Some(t)
-            });
+                    t.poses.push(edits);
+                    view.poses = t.poses.clone();
+                    Some(t)
+                });
             let mirrors;
             if let Some(t) = template {
                 view.meshes = t.meshes.clone();
@@ -493,6 +566,8 @@ impl FrameQueue {
                     cache.rigid_templates.insert(
                         pass.view_key,
                         RigidTemplate {
+                            poses: view.poses.clone(),
+                            validated: None,
                             source: pass.objects.clone(),
                             versions,
                             signature: shader_index.signature(),

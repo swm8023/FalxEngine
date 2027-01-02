@@ -144,6 +144,7 @@ impl PbrRenderer {
     pub async fn submission_report(&self, device: &dyn gpu::Device) -> Result<FrameReport> {
         let mut report = self.capture.read(device).await?;
         report.lod_uploaded_bytes = self.selection.uploaded;
+        report.animation_seconds = self.animation_seconds;
         let values = self.selection.read(device).await?;
         report.selections = self
             .selection
@@ -569,8 +570,11 @@ impl PbrRenderer {
                     .evict_uid(crate::fileloader::uid::ResourceKind::Material, uid);
             }
         }
-        self.prev_animation_seconds = self.animation_seconds;
-        self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
+        // A busy slot, pipeline prewarm or history transfer can retry the
+        // same frame many times. Only a submitted frame advances shader time.
+        let next_seconds = self.next_animation_seconds(frame);
+        let animation_seconds = next_seconds as f32;
+        let prev_animation_seconds = self.animation_seconds as f32;
 
         // Gate both scene and shadow depth before selecting and warming the plan.
         let depth_usage = gpu::TextureUsage::SAMPLED | gpu::TextureUsage::RENDER_ATTACHMENT;
@@ -640,9 +644,9 @@ impl PbrRenderer {
             &mut visibility,
         )?
         else {
-            self.animation_seconds = self.prev_animation_seconds;
             return Ok(false);
         };
+        selection.share_pose_edits(&self.selection, &mut self.cache);
         let frame = chosen.as_ref().unwrap_or(frame);
         // The GPU may cross a boundary even if no candidate set changed. Invalidate
         // both old and current coverage before Atlas::prepare decides to reuse.
@@ -685,8 +689,6 @@ impl PbrRenderer {
 
         let frame_slot = &mut self.frames[slot_idx];
         frame_slot.resources.begin_frame();
-        let animation_seconds = self.animation_seconds as f32;
-        let prev_animation_seconds = self.prev_animation_seconds as f32;
         let default_ug = build_user_globals(
             animation_seconds,
             prev_animation_seconds,
@@ -729,15 +731,13 @@ impl PbrRenderer {
         frame_lists.selected = selection.gpu.clone();
         let retained = frame_slot.retained.take();
         if mode == SubmissionMode::Gpu
-            && !self.enable_hiz
             && views.len() == 1
             && views[0].template_hit
-            && !views[0].pose_changed
             && views[0].forward_only.is_empty()
         {
             frame_lists.retain_input(
                 retained,
-                views[0].meshes.clone(),
+                views[0].poses.clone(),
                 selection.keys.len() as u64 * 4,
             );
         }
@@ -942,6 +942,7 @@ impl PbrRenderer {
                         &mut scene,
                         plan,
                         prev_post_state,
+                        &queued.poses.token,
                     )?;
                 }
 
@@ -1194,6 +1195,8 @@ impl PbrRenderer {
                 atlas.needs_redraw = true;
             }
         }
+        self.prev_animation_seconds = self.animation_seconds;
+        self.animation_seconds = next_seconds;
         self.selection = selection;
         if self.pipeline_cache.all_draws_ready() {
             frame_slot.retained = frame_lists.retain_completed(&self.object_storages);
@@ -1282,6 +1285,10 @@ impl PbrRenderer {
         pipelines.warm_keys(device, shaders, keys, empty, true)
     }
 
+    fn next_animation_seconds(&self, frame: &Frame) -> f64 {
+        self.animation_seconds + f64::from(frame.pbr_passes[0].dt)
+    }
+
     fn prewarm(
         &mut self,
         device: &dyn gpu::Device,
@@ -1289,6 +1296,7 @@ impl PbrRenderer {
         frame: &Frame,
         present_format: Option<gfx::Format>,
     ) -> Result<Option<FrameQueue>> {
+        let next_seconds = self.next_animation_seconds(frame) as f32;
         let mut keys = HashSet::new();
         let features = {
             crate::profile_scope!(
@@ -1307,10 +1315,7 @@ impl PbrRenderer {
                 self.lighting_path,
                 self.debug_view_mode,
                 self.submission_mode != SubmissionMode::Legacy,
-                [
-                    self.animation_seconds as f32,
-                    self.prev_animation_seconds as f32,
-                ],
+                [next_seconds, self.animation_seconds as f32],
                 &mut keys,
             )?
         };

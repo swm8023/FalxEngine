@@ -360,6 +360,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **时钟与顺序的定向复测。** 同一 Intel Graphics 的 DX12，按 Task 8 的实景命令设置 `FALX_VERIFY_TRACE=1`，不设置 SMOKE。College Office 和 After the Rain 在第 12 个成功提交帧 A/B、A/C 各通道最大差均为 0。两个项目冻结输入的 A/A、B/B、I/I、C/C、H/H、A/B、A/I、A/C、A/H 以及每份快照复画的主色与 BaseColor 超差像素都为 0，主深度逐位相同。I 只测 GPU 实例，H 同时测 Cluster 和 Hi-Z。无阴影样本的空 Atlas 不作为投影覆盖证据。Vulkan 的单路定向入口为 `driven_verify::legacy_repeatability`。用临时副本单独输出 UV 仍见同深度不同 UV，强制输出片元深度未消除差异。两者均未作为修复。
 
+**设备隔离。** Intel Graphics 32.0.101.8724 下，零常量混合、模板读取和 Equal 回写相同深度的定向试验均未消除 Vulkan 共面错误。后两项分别出现 43/66/73/58 与 66/58/72/72 个绿色像素，已撤回试验。DX12 与 Android Vulkan 保持原判定。对同机另一适配器的复测单列，不以换卡覆盖失败。
+
 ### Task 10: 动态增量与合并计算
 
 **Files:**
@@ -368,7 +370,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Acceptance:** 在原生路径继续执行剔除与真实间接绘制。按需更新变化的输入，复用不变模板。减少重复编码和按批计算工作，不丢备用能力，不使主影、历史、容量、动静归属与槽位失效。
 
-- [ ] **Step 1:** 对照 Task 8 的 29/554、11/517 个 Pass 与每帧 Dispatch 及空命令。根据开销分离页面、绑定和 Compute 的工作单位，测同几何、跨几何、容量溢出和 65,537 项。
+- [x] **Step 1:** 对照 Task 8 的 29/554、11/517 个 Pass 与每帧 Dispatch 及空命令。根据开销分离页面、绑定和 Compute 的工作单位，测同几何、跨几何、容量溢出和 65,537 项。
 - [ ] **Step 2:** 按原有 1,024、8,192、1/8 移动以及两个实景核验提交、上传、可见覆盖和逐段耗时。以同一命令 `FALX_VERIFY_SWEEP=1` 重跑 `driven_scene`，用图像和跨档验证约束增量复用。
 - [ ] **Step 3:** 按单元验证后 checkpoint，单列收益、退化和轮间波动。
 
@@ -377,6 +379,10 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **动态定位。** 同时开启运行时观测，移动阶段后另跑 8 帧同样的轨迹采集 CPU、GPU 分段。PA2373 直送 1,024 个源实例形成 2,048 条候选，16416 B 选档数据、393216 B 对象常量，后者分成 1,024 次上传。旧的物体槽排列在第一帧就已确定，等缓存命中后再分组无效。按首次分配区分直送成员，并按原序消费准备好的绘制项。切档历史按带代际 ID、几何和规则档位建立索引，引用上一已提交快照的变换，布局一致时避免为所有候选重建映射。
 
 **快照回归。** `cargo test --release --locked -p falx-runtime --lib -- render::sync driven scene::streaming::lod_cut` 通过 52 项，忽略 1 项。新增测试先暴露了按出生顺序核对快照的错误假设，改为按带代际实体标识查找。十二帧轮流移动三名成员，对照每一份在用快照和更新后的快照，确认只复用已退役内存，隐藏成员时重新建立范围。
+
+**驻留补丁与筛选页。** 同一个缓冲上的兼容候选按计算页分配，保留绘制秩和图形批次边界。中间穿插直绘时仍为 1 条直绘、2 条间接，共 1 页，开启或关闭细筛均与参考画面相同。单叶整模按配置选择实例模式，不隐藏细筛组。复用 Hi-Z 时只重用帧槽内的候选存储与管线，每次绑定本帧的投影、历史、当前深度和补绘编码器。移动姿态重写边界，不能重用旧可见性。
+
+PA2373 的 `driven_probe` 在同样的 8,192 实例、每 8 个移动 1 个的轨迹上通过。姿态常量上传 1,024 次降到 1 次，仍为 393,216 B。选档数据另计 16,416 B。普通 C 的 P50/P95 从 87.57/91.37 到 22.27/26.20 ms，随后复用双阶段命令时复测 21.60/24.88 ms。强制细筛加 Hi-Z 从 245.72/975.98 到 30.97/32.66 ms。两次均重新计算可见性，移动 1,024 个实例离开视域后实际减少 12,288 个三角形。这些为不同修订的定向观测，最终同轮 A/B/C 数据另列。
 
 ### Task 11: 混合实例和兼容回归
 
@@ -387,8 +393,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
 
-- [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。 增加三档仅中档先就绪及异步到达、临时兼容切换双向 105 米、历史速度、单面负缩放与阴影和独立引用容量的失败回归。
-- [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。 将 Web 导出包解压到本次验证目录的 `player`，执行 `node --test engine/tools/driven-web.test.mjs`，检查运行状态、实际 WebGPU 命令、连续提交和画布。
+- [x] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。 增加三档仅中档先就绪及异步到达、临时兼容切换双向 105 米、历史速度、单面负缩放与阴影和独立引用容量的失败回归。
+- [x] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。 将 Web 导出包解压到本次验证目录的 `player`，执行 `node --test engine/tools/driven-web.test.mjs`，检查运行状态、实际 WebGPU 命令、连续提交和画布。
 - [ ] **Step 3:** 独立 checkpoint 可复现入口及证据。
 
 **首次加载。** `cargo test --release --locked -p falx-runtime --lib -- scene::streaming::lod_cut render::sync` 通过 46 项，忽略 1 项。在 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 中，目标 0、入口 2 均未就绪，只有 1 可用时，修复前提取为 0 个实例。完整绑定作提取载体后，按 1、2、0 到达的三次提交均有同一实例，投影标记、材质和候选档可查。此处只覆盖流送到 RenderScene。
@@ -407,14 +413,16 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Web 完整场景。** 对验证目录内的 `small-scene` 副本，运行 `target/release/falx-cli.exe export --platform web --project build/verification/gpu-driven-render-v1/examples/small-scene --output build/verification/gpu-driven-render-v1/player.zip`。解包至同级 `player`，设置 `FALX_VERIFY_WEB=1` 运行 `node --test engine/tools/driven-web.test.mjs`，缺包即失败。普通静态服务器不能解析包内的 Cook 路径。测试使用导出时构建的 `falx-web-server`，仅在本机回环地址提供资源，结束后关闭。Edge 159.0.4402.78、Intel Xe-LPG、1280×720，通过。加载 29 个资源路径，状态 2，实际排队次数从 4 增至 24，同一窗口内累计 drawIndexed 从 8 到 240，间接绘制为 0，画布 22,951 色，没有 WebGPU 或页面错误。该计数覆盖页面所有 Pass，只验证兼容绘制。另运行 `node --test engine/tools/render-depth.test.mjs`，读得场景、阴影深度 0.25、0.75。
 
+**补充复测。** PA2373 的完整程序包含单面、异步切档、绑定变化、光源移动、投影停用和共面顺序，用新查询回放再通过一次。四次共面命中均为红 1,575、绿 0。Intel DX12 同样通过，Intel Vulkan 有相同深度下的颜色反例，见 Task 9。重新排序断言的报告时机，使独立的分页、剔除和帧时检查先完成，共面错误依然会使测试失败。
+
 ### Task 12: 复跑批准稿验收
 
 **Files:**
-- Modify: `docs/wiki/engine/gpu-driven-rendering.md`、`docs/wiki/engine/profiler.md`、`docs/plans/2027-01-02-gpu-driven-render-pipeline/plan-gpu-driven-render-pipeline.md`
+- Modify: `docs/wiki/engine/gpu-driven-rendering.md`、`docs/wiki/engine/profiler.md`、`docs/plans/2027-01-02-gpu-driven-render-pipeline/plan-gpu-driven-render-pipeline.md`、`engine/runtime/rhi/wgpu/wgpu_device.rs`
 - Verify: `docs/scope/2027-01-02-gpu-driven-render-pipeline.md`
 
 **Acceptance:** 对照批准稿 12 项，保留失败、部分通过和实测范围。比较同一设备、质量、视角、预热和重复轮次下的 P50、P95、计数和上传。
 
-- [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。
+- [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。 通过 `FALX_VERIFY_ADAPTER` 在 Windows 离屏验证中指定适配器全名，找不到或不满足要求则报错。保留默认卡 Intel 与 RTX 5070 的独立实测。
 - [ ] **Step 2:** 同步已验证行为，运行 plan 与 wiki 校验和差异检查，按单元 checkpoint。
 - [ ] **Step 3:** 核对已推送基点、远端和主工作树隔离状态。按实际验收结果执行 finalize，保留未合入分支，禁止强推、重置或处理其他工作树。

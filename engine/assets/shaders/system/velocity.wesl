@@ -41,10 +41,13 @@ fn vertex_velocity_opaque(
     @location(0) position: vec3<f32>,
     @location(7) draw_ids: vec2<u32>,
 ) -> VelocityOpaqueOutput {
-    let obj = objects[draw_ids.x];
+    // Only velocity draws may carry a reset in bit 31. Strip it before
+    // addressing the page-local object, and pass invalid clip.w on a cut.
+    let slot = draw_ids.x & 0x7fffffffu;
+    let obj = objects[slot];
     let now = geometry.vp * transform_world_position(obj, position);
     let old = geometry.previous_vp * transform_prev_world_position(obj, position);
-    return VelocityOpaqueOutput(now, now, old, draw_ids.x);
+    return VelocityOpaqueOutput(now, now, select(old, vec4<f32>(0.0), slot != draw_ids.x), slot);
 }
 
 // Dual-buffer Skinned Velocity: Slot 0 = curr deformed buffer, Slot 2 (@location(8)) = prev deformed buffer.

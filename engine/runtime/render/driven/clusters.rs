@@ -1,4 +1,5 @@
-//! GPU selection for rigid sections. Each batch owns its indirect and fallback pages.
+//! One Count/Scan/Scatter per compatible geometry page. Graphics batches
+//! retain their own states, ordered item ranges and exclusive index intervals.
 use crate::render::graph::{BufferTag, GpuUniform, RgHandle, RgPassParams, SystemShaderContract};
 use crate::rhi::{gfx, gpu};
 
@@ -10,7 +11,7 @@ pub struct ClusterOptions {
     pub prefer_instancing: bool,
     pub bypass_bvh: bool,
     pub index_limit: Option<u32>,
-    /// Limit on logical index-to-vertex references, including repeated vertices.
+    /// Physical 16-byte instance-section entries in the vertex reference table.
     pub reference_limit: Option<u32>,
 }
 
@@ -38,7 +39,7 @@ struct Params {
     commands: RgHandle<BufferTag>,
     #[rg(storage_write, name = "visible")]
     visible: RgHandle<BufferTag>,
-    #[rg(uniform_pod=ClusterPhase,name="cluster_phase_v2")]
+    #[rg(uniform_pod=ClusterPhase,name="cluster_phase_v3")]
     phase: gfx::Buffer,
 }
 
@@ -94,6 +95,15 @@ pub(crate) struct Draw {
     pub bindings: gfx::Bindings,
     pub indices: gfx::Buffer,
     pub bytes: u64,
+    pub command: u32,
+    /// First command of the exact full-geometry backup, if reachable.
+    pub fallback: Option<u32>,
+}
+
+pub(crate) struct Batch {
+    pub draws: std::ops::Range<usize>,
+    pub pipeline: gfx::GraphicsPipeline,
+    pub layout: gpu::BindGroupLayout,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,7 +112,7 @@ pub(crate) fn encode(
     encoder: &mut gpu::CommandEncoder,
     resources: &mut DrawResources,
     pipeline: &ComputePipelineEntry,
-    pulling: (gfx::GraphicsPipeline, gpu::BindGroupLayout),
+    graphics: &[Batch],
     planes: &CullFrustum,
     candidates: &[Candidate],
     inputs: &[Input],
@@ -113,7 +123,7 @@ pub(crate) fn encode(
     selection: Option<&gfx::Buffer>,
     options: ClusterOptions,
     probe: Option<&super::hiz::Probe>,
-) -> Result<IndirectList> {
+) -> Result<Vec<IndirectList>> {
     use gpu::BufferUsage as U;
     let page = &inputs[0].slice.page.buffer;
     let mut rows: Vec<[u32; 4]> = planes
@@ -121,7 +131,11 @@ pub(crate) fn encode(
         .iter()
         .map(|p| p.to_array().map(f32::to_bits))
         .collect();
-    let mut args = vec![0u8; 20];
+    ensure(
+        !graphics.is_empty() && graphics.len() <= inputs.len(),
+        "invalid graphics page",
+    )?;
+    let mut args = vec![0u8; 20 * graphics.len()];
     let stride = if probe.is_some() { 13u32 } else { 9u32 };
     let mut upper = 0u64;
     let mut spans = 0usize;
@@ -162,7 +176,12 @@ pub(crate) fn encode(
             ]);
             let first = geom.base as u32;
             rows.push([first, s.index / 4, s.nodes, s.order]);
-            rows.push([section.start, section.end, group as u32, first_instance]);
+            rows.push([
+                section.start,
+                section.end,
+                (graphics.len() + group) as u32 | (u32::from(c.velocity) << 31),
+                first_instance,
+            ]);
             // Affine transforms only need xyz. Pack the leaf scratch range
             // and original section into the unused fourth components.
             let mut transform = geom
@@ -186,12 +205,49 @@ pub(crate) fn encode(
     let limit = limits
         .storage_binding_bytes
         .min(device.capabilities().max_buffer_size);
-    let ref_bytes = u64::from(n) * 16;
+    let ref_count = n.min(options.reference_limit.unwrap_or(n));
+    let ref_bytes = u64::from(ref_count.max(1)) * 16;
     let available = remaining_output(capture).saturating_sub(ref_bytes);
-    let upper = upper.min(limit.min(available) / 4).min(u32::MAX as u64) as u32;
     let cap = upper
-        .min(options.index_limit.unwrap_or(upper))
-        .min(options.reference_limit.unwrap_or(upper));
+        .min(limit.min(available) / 4)
+        .min(u64::from(options.index_limit.unwrap_or(u32::MAX))) as u32;
+    let backup = u64::from(cap) < upper || ref_count < n;
+    if !backup {
+        // This includes every possible leaf and reference, before either
+        // occlusion phase. Even a fully visible page cannot overflow.
+        args.truncate(20 * graphics.len());
+    }
+    let mut offset = 0u64;
+    let mut next_draw = 0;
+    let mut item = 0usize;
+    for (id, group) in graphics.iter().enumerate() {
+        ensure(
+            group.draws.start == next_draw && !group.draws.is_empty(),
+            "noncontiguous cluster state",
+        )?;
+        let start = offset.min(u64::from(cap)) as u32;
+        args[id * 20 + 8..id * 20 + 12].copy_from_slice(&start.to_le_bytes());
+        for batch in &batches[group.draws.clone()] {
+            let DrawGeometry::IndexedMesh { index_count, .. } = batch.geometry;
+            let DrawBindingMode::Storage {
+                first_instance,
+                instance_count,
+            } = batch.binding_mode;
+            ensure(
+                first_instance as usize == item,
+                "noncontiguous cluster inputs",
+            )?;
+            item += instance_count as usize;
+            offset += u64::from(index_count) * u64::from(instance_count);
+        }
+        // The last affine row's w is ignored by both frustum and Hi-Z tests.
+        rows[6 + id * stride as usize + 8][3] = item as u32;
+        next_draw = group.draws.end;
+    }
+    ensure(
+        item == inputs.len() && next_draw == batches.len() && offset == upper,
+        "incomplete cluster page",
+    )?;
     let bytes: Vec<_> = rows
         .into_iter()
         .flatten()
@@ -211,6 +267,7 @@ pub(crate) fn encode(
         Some(&bytes),
         uploaded,
     )?;
+    pages.track_poses(candidates, stride as usize * 16);
     let template = pages.get(
         device,
         "Cluster.Template",
@@ -249,7 +306,7 @@ pub(crate) fn encode(
     let refs = pages.get(
         device,
         "Cluster.Refs",
-        inputs.len() * 16,
+        ref_bytes as usize,
         U::STORAGE | U::COPY_SRC,
         None,
         uploaded,
@@ -270,7 +327,7 @@ pub(crate) fn encode(
         .min(limits.workgroups_per_dimension);
     for (i, (label, x)) in [
         ("ClusterCount", n.div_ceil(64)),
-        ("ClusterScan", 1),
+        ("ClusterScan", graphics.len() as u32),
         ("ClusterScatter", n),
     ]
     .into_iter()
@@ -279,7 +336,7 @@ pub(crate) fn encode(
         let phase = ClusterPhase {
             config: [
                 i as u32,
-                n,
+                n | (ref_count << 16),
                 cap,
                 (groups << 8) | (stride << 1) | u32::from(!options.bypass_bvh),
             ],
@@ -321,35 +378,56 @@ pub(crate) fn encode(
             [x, if i == 2 { groups } else { 1 }, 1],
         );
     }
-    let bindings = device.bind_group(
-        &pulling.1,
-        &[
-            gpu::BindingEntry {
-                binding: 0,
-                resource: gpu::Binding::Buffer(page),
-            },
-            gpu::BindingEntry {
-                binding: 1,
-                resource: gpu::Binding::Buffer(&refs),
-            },
-        ],
-    )?;
     capture
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));
-    capture
-        .clusters
-        .push((pass_index, scratch, u64::from(n) * 32));
-    Ok(IndirectList {
-        batches: start..start + batches.len(),
-        draws: batches.to_vec(),
-        commands,
-        visible,
-        cluster: Some(Draw {
-            pipeline: pulling.0,
-            bindings,
-            indices,
-            bytes: (size * 4) as u64,
-        }),
-    })
+    capture.clusters.push((
+        pass_index,
+        scratch,
+        u64::from(n) * 32,
+        graphics.len() as u32,
+    ));
+    // Post-submit inspection only. Keep this bounded even during a large
+    // performance sweep; no readback is enqueued by the renderer itself.
+    if size <= 256 && ref_count <= 8 && capture.compact.len() < 16 {
+        capture.compact.push((
+            pass_index,
+            indices.clone(),
+            (size * 4) as u64,
+            refs.clone(),
+            ref_bytes,
+        ));
+    }
+    let mut out = Vec::with_capacity(graphics.len());
+    for (id, state) in graphics.iter().enumerate() {
+        let bindings = device.bind_group(
+            &state.layout,
+            &[
+                gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::Buffer(page),
+                },
+                gpu::BindingEntry {
+                    binding: 1,
+                    resource: gpu::Binding::Buffer(&refs),
+                },
+            ],
+        )?;
+        out.push(IndirectList {
+            first_command: 0,
+            batches: start + state.draws.start..start + state.draws.end,
+            draws: batches[state.draws.clone()].to_vec(),
+            commands: commands.clone(),
+            visible: visible.clone(),
+            cluster: Some(Draw {
+                pipeline: state.pipeline.clone(),
+                bindings,
+                indices: indices.clone(),
+                bytes: (size * 4) as u64,
+                command: id as u32,
+                fallback: backup.then_some((graphics.len() + state.draws.start) as u32),
+            }),
+        });
+    }
+    Ok(out)
 }

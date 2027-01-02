@@ -143,7 +143,7 @@ fn mat3x4_rows(m: Mat4) -> [[f32; 4]; 3] {
 
 /// Stable key identifying one object (or planar-receiver submesh) inside a view's
 /// `PersistentObjectStorage`.
-pub type ObjectStorageKey = (u64, Option<u16>);
+pub type ObjectStorageKey = (u64, Option<u32>);
 
 const INITIAL_OBJECT_STORAGE_SLOTS: usize = 64;
 const INITIAL_DRAW_INSTANCE_CAPACITY: usize = 256;
@@ -199,6 +199,8 @@ pub const PREV_POSITION_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> = gpu::V
 #[derive(Default)]
 pub struct PersistentObjectStorage {
     stamp: std::sync::Arc<()>,
+    pose_owner: Option<(std::sync::Arc<()>, bool)>,
+    topology_changed: bool,
     last_retire: u64,
     key_to_slot: HashMap<ObjectStorageKey, u32>,
     slot_keys: Vec<Option<ObjectStorageKey>>,
@@ -255,6 +257,7 @@ impl PersistentObjectStorage {
         };
 
         let idx = slot as usize;
+        self.topology_changed |= !self.slot_initialized[idx];
         self.slot_last_seen_frame[idx] = self.frame_index;
 
         let mut scratch = [0u8; OBJECT_UNIFORM_BYTES];
@@ -332,6 +335,22 @@ impl PersistentObjectStorage {
     /// Never bind a storage range larger than the granted limit. A page holds
     /// at most 65,536 records (12 MiB), including unused growth capacity.
     pub(crate) fn flush_pages(&mut self, device: &dyn gpu::Device) -> Result<()> {
+        self.flush_template(device, None).map(|_| ())
+    }
+
+    /// Storage is shared by frame slots. A different slot can upload motion
+    /// between two uses of this slot. Preserve its bindings only when the
+    /// owning template, history validity and every physical slot are intact.
+    pub(crate) fn flush_template(
+        &mut self,
+        device: &dyn gpu::Device,
+        owner: Option<(&std::sync::Arc<()>, bool)>,
+    ) -> Result<u64> {
+        let compatible = owner.is_some_and(|(token, previous)| {
+            self.pose_owner.as_ref().is_some_and(|(prior, valid)| {
+                std::sync::Arc::ptr_eq(token, prior) && previous == *valid
+            })
+        });
         let bytes = device.capabilities().max_buffer_size;
         let bound = device
             .indirect_limits()
@@ -355,6 +374,7 @@ impl PersistentObjectStorage {
             dirty = rest;
             let grow = self.pages.get(page).is_none_or(|(_, cap)| *cap < count);
             if grow {
+                self.topology_changed = true;
                 let cap = count
                     .max(INITIAL_OBJECT_STORAGE_SLOTS)
                     .next_power_of_two()
@@ -397,13 +417,15 @@ impl PersistentObjectStorage {
                 }
             }
         }
-        if self.last_flush_upload_calls > 0 {
+        if self.topology_changed || !compatible && self.last_flush_upload_calls > 0 {
             self.stamp = Default::default();
         }
+        self.topology_changed = false;
+        self.pose_owner = owner.map(|(token, valid)| (token.clone(), valid));
         for index in self.dirty_slots.drain(..) {
             self.slot_dirty[index as usize] = false;
         }
-        Ok(())
+        Ok(self.last_flush_uploaded_bytes as u64)
     }
 
     /// Drops the GPU buffer (e.g. on device reset) while marking occupied CPU slots dirty

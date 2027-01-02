@@ -287,7 +287,8 @@ pub struct ViewPostState {
     // The same identity can reference several candidate meshes before GPU
     // selection. Keep all of them, never just the last tier in CPU list order.
     pub(crate) model_source: Option<std::sync::Arc<[PbrDrawItem]>>,
-    pub(crate) models: std::sync::Arc<HashMap<(u64, AssetUid), Mat4>>,
+    model_layout: std::sync::Arc<()>,
+    pub(crate) models: std::sync::Arc<HashMap<ModelKey, usize>>,
 }
 
 impl ViewPostState {
@@ -623,6 +624,18 @@ pub fn jitter(n: u32, size: Size) -> [f32; 2] {
     ]
 }
 
+type ModelKey = (u64, AssetUid, Option<(u64, u64, u8)>);
+fn model_key(o: &PbrDrawItem) -> ModelKey {
+    (
+        o.object_key,
+        o.mesh.uid,
+        o.source
+            .payload
+            .as_ref()
+            .map(|p| (o.source.model, p.revision, o.source.committed)),
+    )
+}
+
 /// Returns an object's previous-frame model matrix only when camera and mesh history are continuous.
 pub fn previous_model(
     previous: Option<&ViewPostState>,
@@ -632,8 +645,10 @@ pub fn previous_model(
 ) -> Option<Mat4> {
     previous
         .filter(|h| h.size == size && continuous(h.camera, pass.camera))
-        .and_then(|h| h.models.get(&(obj.object_key, obj.mesh.uid)))
-        .copied()
+        .and_then(|h| {
+            let index = *h.models.get(&model_key(obj))?;
+            Some(h.model_source.as_ref()?.get(index)?.model)
+        })
 }
 
 #[cfg(test)]

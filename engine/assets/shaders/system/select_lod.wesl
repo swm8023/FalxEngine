@@ -27,6 +27,9 @@ fn select_main(@builtin(global_invocation_id) id:vec3<u32>) {
     var old = seed.y;
     if payloads[0].z != 0u { old = history[slot]; }
     else if seed.x != missing { old = history[seed.x]; }
+    // Bits 0..7 carry the level. Bit 8 invalidates velocity on a
+    // discontinuity; never use a candidate's mere presence as history.
+    old &= ~256u;
     var chosen = missing;
     var nearest_ready = missing;
     var last_ready = missing;
@@ -52,10 +55,11 @@ fn select_main(@builtin(global_invocation_id) id:vec3<u32>) {
         }
         if tier.x == spec.z { entry_ready = true; }
     }
-    if ready_count <= 1u { actual[slot] = last_ready; return; }
-    if retain_old && old < chosen { actual[slot] = old; return; }
-    if chosen_ready { actual[slot] = chosen; return; }
-    if old_ready { actual[slot] = old; return; }
-    if entry_ready { actual[slot] = spec.z; return; }
-    actual[slot] = select(nearest_ready,last_ready,nearest_ready == missing);
+    var level = select(nearest_ready,last_ready,nearest_ready == missing);
+    if ready_count <= 1u { level = last_ready; }
+    else if retain_old && old < chosen { level = old; }
+    else if chosen_ready { level = chosen; }
+    else if old_ready { level = old; }
+    else if entry_ready { level = spec.z; }
+    actual[slot] = level | select(0u,256u,level!=old);
 }

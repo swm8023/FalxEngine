@@ -744,10 +744,16 @@ fn compile_graphics(
                 gfx::Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
                 gfx::Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
             },
+            front_face: match key.cull {
+                gfx::CullMode::NoneCw | gfx::CullMode::BackCw | gfx::CullMode::FrontCw => {
+                    wgpu::FrontFace::Cw
+                }
+                _ => wgpu::FrontFace::Ccw,
+            },
             cull_mode: match key.cull {
-                gfx::CullMode::None => None,
-                gfx::CullMode::Back => Some(wgpu::Face::Back),
-                gfx::CullMode::Front => Some(wgpu::Face::Front),
+                gfx::CullMode::None | gfx::CullMode::NoneCw => None,
+                gfx::CullMode::Back | gfx::CullMode::BackCw => Some(wgpu::Face::Back),
+                gfx::CullMode::Front | gfx::CullMode::FrontCw => Some(wgpu::Face::Front),
             },
             ..Default::default()
         },
