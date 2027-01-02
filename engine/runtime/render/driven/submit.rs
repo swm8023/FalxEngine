@@ -144,7 +144,7 @@ pub(crate) fn encode(
         Some(&inputs),
         uploaded,
     )?;
-    pages.track_poses(candidates, 64);
+    pages.track_poses(candidates, super::resident::CandidateLayout::Instance);
     let visible = pages.get(
         device,
         "InstanceCull.Visible",

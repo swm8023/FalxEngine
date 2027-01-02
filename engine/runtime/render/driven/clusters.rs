@@ -136,7 +136,10 @@ pub(crate) fn encode(
         "invalid graphics page",
     )?;
     let mut args = vec![0u8; 20 * graphics.len()];
-    let stride = if probe.is_some() { 13u32 } else { 9u32 };
+    let layout = super::resident::CandidateLayout::Cluster {
+        probe: probe.is_some(),
+    };
+    let stride = layout.rows();
     let mut upper = 0u64;
     let mut spans = 0usize;
     let mut max_leaves = 1usize;
@@ -267,7 +270,7 @@ pub(crate) fn encode(
         Some(&bytes),
         uploaded,
     )?;
-    pages.track_poses(candidates, stride as usize * 16);
+    pages.track_poses(candidates, layout);
     let template = pages.get(
         device,
         "Cluster.Template",

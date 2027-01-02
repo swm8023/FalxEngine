@@ -149,12 +149,68 @@ pub(crate) struct Pages {
     entries: Vec<Page>,
     next: usize,
 }
+#[derive(Clone, Copy)]
+pub(super) enum CandidateLayout {
+    Instance,
+    Cluster { probe: bool },
+}
+
+impl CandidateLayout {
+    pub fn rows(self) -> u32 {
+        match self {
+            Self::Instance => 4,
+            Self::Cluster { probe: false } => 9,
+            Self::Cluster { probe: true } => 13,
+        }
+    }
+}
+
 struct Page {
+    candidates: Option<CandidateLayout>,
     size: usize,
     bytes: Vec<u8>,
     usage: gpu::BufferUsage,
     buffer: gfx::Buffer,
     name: &'static str,
+}
+
+/// Range costs on discrete adapters can dominate the payload. Copy short
+/// unchanged gaps in the same CPU-backed candidate page, but never bridge
+/// distant edits or a page boundary. One moving member in eight can
+/// modify two adjacent 32-byte bounds in a 16 x 64-byte run. Limit each
+/// span to this 16:1 byte ratio, with gaps below 4 KiB. Hi-Z words in the
+/// gaps are reset by test_bounds before either phase reads them.
+fn candidate_span(edits: &[(usize, usize, usize)]) -> (usize, usize) {
+    let (page, first, mut end) = edits[0];
+    let mut payload = end - first;
+    let mut count = 1;
+    for &(next, start, last) in &edits[1..] {
+        payload += last - start;
+        if next != page || start.saturating_sub(end) >= 4096 || last - first > payload * 16 {
+            break;
+        }
+        end = end.max(last);
+        count += 1;
+    }
+    (count, end)
+}
+
+#[test]
+fn driven_pose_updates_coalesce_bounded_gaps_per_page() {
+    // Sparse instance records and Cluster records with the optional Hi-Z mask.
+    for (stride, bytes) in [(64, 32), (144, 144), (208, 144)] {
+        let end = 96 + 8 * stride + bytes;
+        let rows = [
+            (0, 96, 96 + bytes),
+            (0, 96 + 8 * stride, end),
+            (0, end + 4096, end + 4096 + bytes),
+            (1, 96, 96 + bytes),
+        ];
+        assert_eq!(candidate_span(&rows), (2, end));
+        assert_eq!(candidate_span(&rows[2..]), (1, end + 4096 + bytes));
+        let pairs = [0, 1, 16, 17].map(|i| (0, i * stride, i * stride + bytes));
+        assert_eq!(candidate_span(&pairs), (4, 17 * stride + bytes));
+    }
 }
 
 impl Pages {
@@ -205,11 +261,18 @@ impl Pages {
         self.edits.clear();
         self.recording = enabled;
     }
-    pub fn track_poses(&mut self, candidates: &[super::submit::Candidate], stride: usize) {
+    pub(super) fn track_poses(
+        &mut self,
+        candidates: &[super::submit::Candidate],
+        layout: CandidateLayout,
+    ) {
+        let page = self.next - 1;
+        let stride = layout.rows() as usize * 16;
+        debug_assert_eq!(self.entries[page].size, 96 + stride * candidates.len());
+        self.entries[page].candidates = Some(layout);
         if !self.recording {
             return;
         }
-        let page = self.next - 1;
         for (k, obj) in candidates.iter().enumerate() {
             if self.offsets.len() <= obj.source_index {
                 self.offsets
@@ -230,7 +293,7 @@ impl Pages {
         };
         for &(page, start) in locations {
             let entry = &mut self.entries[page];
-            let cluster = entry.name == "Cluster.Records";
+            let cluster = matches!(entry.candidates, Some(CandidateLayout::Cluster { .. }));
             let bytes = &mut entry.bytes;
             let mut dirty = false;
             let mut xyz = |word: usize, v: [f32; 3]| {
@@ -264,7 +327,7 @@ impl Pages {
         uploaded: &mut u64,
         resources: &mut crate::render::draw_resources::DrawResources,
         mut view: Option<&mut super::hiz::View>,
-    ) -> Result<()> {
+    ) -> Result<(usize, usize)> {
         ensure(!self.kernels.is_empty(), "missing GPU cull kernels")?;
         let header = frustum
             .planes
@@ -273,26 +336,25 @@ impl Pages {
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
         for page in &mut self.entries {
-            if matches!(page.name, "InstanceCull.Candidates" | "Cluster.Records")
-                && page.bytes[..96] != header
-            {
+            if page.candidates.is_some() && page.bytes[..96] != header {
                 device.upload_buffer(&page.buffer, 0, &header)?;
                 page.bytes[..96].copy_from_slice(&header);
                 *uploaded += 96;
             }
         }
+        let edits = self.edits.len();
+        let mut writes = 0;
         self.edits.sort_unstable();
-        let mut pending = self.edits.drain(..).peekable();
-        while let Some((page, start, mut end)) = pending.next() {
+        let mut pending = self.edits.as_slice();
+        while let Some(&(page, start, _)) = pending.first() {
             let entry = &self.entries[page];
-            // Collapse adjacent records and the ID padding between them.
-            while let Some((_, _, last)) = pending.next_if(|&(p, s, _)| p == page && s <= end + 32)
-            {
-                end = last;
-            }
+            let (count, end) = candidate_span(pending);
             device.upload_buffer(&entry.buffer, start as u64, &entry.bytes[start..end])?;
+            writes += 1;
             *uploaded += (end - start) as u64;
+            pending = &pending[count..];
         }
+        self.edits.clear();
         self.next = self.entries.len();
         self.next_order = self.orders.len();
         for op in &self.kernels {
@@ -317,7 +379,7 @@ impl Pages {
                 )?,
             }
         }
-        Ok(())
+        Ok((edits, writes))
     }
     pub fn reserved_bytes(&self) -> u64 {
         self.entries.iter().map(|p| p.size as u64).sum()
@@ -367,6 +429,7 @@ impl Pages {
                 *uploaded += size as u64;
             }
             let entry = Page {
+                candidates: None,
                 buffer,
                 name,
                 usage,

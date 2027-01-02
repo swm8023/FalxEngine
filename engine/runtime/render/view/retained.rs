@@ -184,7 +184,7 @@ impl FrameRendererLists {
                 self.hiz.views.get_mut(&0),
             );
             resources.cull_pages = pages;
-            result?;
+            (report.cull_record_edits, report.cull_record_uploads) = result?;
             self.capture = capture;
             self.retained = Some(old);
             return Ok(true);

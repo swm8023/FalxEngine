@@ -317,6 +317,73 @@ fn verify_streamed_members(device: &mut WgpuDevice, shaders: PbrShaders<'_>, tar
             report.main_shading(1)
         );
     }
+    // Screen-size assets still commit on the CPU. Move only the streaming
+    // source, leaving the renderer camera fixed at the original pose.
+    let uid = AssetUid::deterministic("streamed", "screen");
+    let lod = LodSpec {
+        metric: falx_runtime::fileloader::world_format::LodMetric::ScreenSize,
+        levels: [0.8, 0.1, 0.0]
+            .map(|threshold| LodLevelSpec { threshold })
+            .to_vec(),
+        ..lod
+    };
+    let model =
+        MeshDefinition::from_geometries("screen", 1, uid, &ids, Some(&lod), |_| Some(&info))
+            .unwrap();
+    let mut screen_world = World::new(WorldId(160));
+    let ecs = &mut screen_world.ecs;
+    ecs.insert_resource(SubmissionMode::Gpu);
+    let source = ecs.spawn((StreamingSource::default(), pose(1., 1.))).id();
+    let object = ecs.spawn((pose(0., 1.), WorldTransform::default())).id();
+    install_source_model(ecs, object, &model, MeshRendererSpec::new(uid), None).unwrap();
+    let mut screen_scene = RenderScene::new(WorldId(160));
+    let mut screen = PbrRenderer::default();
+    screen.set_depth_capture(true);
+    screen.set_lighting_path(LightingPath::Deferred);
+    assert!(screen.set_submission_mode(SubmissionMode::Gpu));
+    let mut last = None;
+    for (distance, level) in [(1., 0), (8., 1), (80., 2)] {
+        screen_world.ecs.increment_change_tick();
+        screen_world
+            .ecs
+            .entity_mut(source)
+            .insert(pose(distance, 1.));
+        propagate_transforms(&mut screen_world.ecs, Tick::new(0));
+        step_lod_residency_and_cut(&mut screen_world, &store, &mut life);
+        screen_scene
+            .apply_delta(extract_world_delta(&mut screen_world, &store))
+            .unwrap();
+        let items = screen_scene.draw_items_snapshot();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].source.payload.is_none());
+        assert_eq!(items[0].mesh.uid, ids[level]);
+        frame.number += 1;
+        frame.pbr_passes[0].objects = items;
+        assert!(screen.draw(device, shaders, &frame).unwrap());
+        let report = block_on(screen.submission_report(device)).unwrap();
+        assert!(report.selections.is_empty());
+        assert_eq!(report.actual, SubmissionMode::Gpu);
+        assert_eq!(report.main_shading(1).triangles, 12);
+        let mut full = PbrRenderer::default();
+        full.set_depth_capture(true);
+        full.set_lighting_path(LightingPath::Deferred);
+        assert!(full.draw(device, shaders, &frame).unwrap());
+        let capture = |r: &PbrRenderer| {
+            block_on(r.submitted_depth_samples(device, 1))
+                .unwrap()
+                .unwrap()
+        };
+        let result = capture(&screen);
+        assert!(result == capture(&full), "screen metric atlas {distance}");
+        if let Some((d, s)) = last.take() {
+            assert!(
+                d != result.0 && s != result.1,
+                "screen metric silhouette {distance}"
+            );
+        }
+        last = Some(result);
+        println!("DRIVEN_SCREEN {target} source={distance} cpu_tier={level}");
+    }
 }
 
 fn verify_tier_motion(device: &mut WgpuDevice, shaders: PbrShaders<'_>) {
@@ -1067,6 +1134,27 @@ fn move_subset(frame: &mut Frame, moving: usize) {
     }
 }
 
+// A busy frame slot or a pending handoff can postpone publication.
+// Retrying must use exactly the same frame, including its number.
+fn submit_transfer(
+    device: &mut WgpuDevice,
+    shaders: PbrShaders<'_>,
+    renderer: &mut PbrRenderer,
+    frame: &Frame,
+) {
+    for _ in 0..8 {
+        if renderer.draw(device, shaders, frame).unwrap() {
+            return;
+        }
+        let ticket = device
+            .queue()
+            .submit(vec![device.encoder().finish()])
+            .unwrap();
+        block_on(device.queue().wait(ticket)).unwrap();
+    }
+    panic!("transfer failed to publish frame {}", frame.number);
+}
+
 fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
     use SubmissionMode::*;
     use falx_runtime::{
@@ -1291,7 +1379,7 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     .all(|(a, b)| a.abs_diff(*b) <= 1)
             );
             println!(
-                "DRIVEN_GRID_COUNTS {target} {mode:?} cluster={cluster} hiz={hiz} count={count} near={near} main={main:?} ranges={:?} uploaded={} template_hits={} order_hits={} replayed={} cluster_output={} pose_upload_calls={} pose_upload_bytes={}",
+                "DRIVEN_GRID_COUNTS {target} {mode:?} cluster={cluster} hiz={hiz} count={count} near={near} main={main:?} ranges={:?} uploaded={} template_hits={} order_hits={} replayed={} cluster_output={} pose_upload_calls={} pose_upload_bytes={} cull_edits={} cull_writes={}",
                 report.ranges,
                 report.uploaded_bytes,
                 report.template_hits,
@@ -1299,7 +1387,9 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 report.replayed,
                 report.cluster_output_bytes,
                 report.pose_upload_calls,
-                report.pose_upload_bytes
+                report.pose_upload_bytes,
+                report.cull_record_edits,
+                report.cull_record_uploads
             );
             if count == 8192 {
                 let phase = if moving == 0 { "" } else { "moving " };
@@ -1326,9 +1416,19 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 }
                 for step in 0..4 {
                     frame.number += 1;
-                    assert!(renderer.draw(device, shaders, &frame).unwrap());
+                    submit_transfer(device, shaders, &mut renderer, &frame);
                     let shifted = block_on(renderer.submission_report(device)).unwrap();
                     assert_eq!(shifted.actual, mode);
+                    if mode == Gpu && step == 0 {
+                        println!(
+                            "DRIVEN_PATCH {target} cluster={cluster} hiz={hiz} edits={} writes={} bytes={}",
+                            shifted.cull_record_edits,
+                            shifted.cull_record_uploads,
+                            shifted.uploaded_bytes
+                        );
+                        assert!(shifted.cull_record_edits >= count / moving);
+                        assert!(shifted.cull_record_uploads < count / moving);
+                    }
                     let remaining = shifted.main_shading(1).triangles;
                     assert_eq!(remaining + 12 * (count / moving) as u64, main.triangles);
                     let color =
@@ -1342,26 +1442,32 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     );
                 }
             }
-            if count == 1024 && mode != Legacy && !hiz {
+            if count == 1024 && mode != Legacy {
                 // No change to the range union. Every instance now crosses
                 // its 3.575 m exit. Reusing the old count or LOD fails here.
-                frame.number += 1;
                 frame.pbr_passes[0].camera.eye[2] = 4.;
-                assert!(renderer.draw(device, shaders, &frame).unwrap());
-                let moved = block_on(renderer.submission_report(device)).unwrap();
-                assert_eq!(moved.selections.len(), count);
-                assert!(moved.selections.iter().all(|(_, tier)| *tier == Some(1)));
-                assert_eq!(moved.replayed, mode == Gpu);
-                assert_eq!(moved.main_shading(1).triangles, main.triangles);
-                let color =
-                    block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
-                let other = moved_reference.get_or_insert_with(|| color.clone());
-                assert!(other.iter().zip(&color).all(|(a, b)| a.abs_diff(*b) <= 1));
-                assert_ne!(image, color);
-                println!(
-                    "DRIVEN_REPLAY {target} {mode:?} cluster={cluster} all_far={} triangles={} replayed={}",
-                    count, main.triangles, moved.replayed
-                );
+                // A changed view-projection invalidates the old pyramid. The
+                // first frame loses its recheck phase, then both slots warm up.
+                for step in 0..4 {
+                    frame.number += 1;
+                    submit_transfer(device, shaders, &mut renderer, &frame);
+                    let moved = block_on(renderer.submission_report(device)).unwrap();
+                    assert_eq!(moved.selections.len(), count);
+                    assert!(moved.selections.iter().all(|(_, tier)| *tier == Some(1)));
+                    if step == 0 || step == 3 || !hiz {
+                        assert_eq!(moved.replayed, mode == Gpu && (!hiz || step != 0));
+                    }
+                    assert_eq!(moved.main_shading(1).triangles, main.triangles);
+                    let color =
+                        block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+                    let other = moved_reference.get_or_insert_with(|| color.clone());
+                    assert!(other.iter().zip(&color).all(|(a, b)| a.abs_diff(*b) <= 1));
+                    assert_ne!(image, color);
+                    println!(
+                        "DRIVEN_REPLAY {target} {mode:?} cluster={cluster} hiz={hiz} step={step} all_far={} triangles={} replayed={}",
+                        count, main.triangles, moved.replayed
+                    );
+                }
             }
         }
     }
@@ -1794,54 +1900,95 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
     }
     // A newly visible capture changes ownership without changing renderer
     // mode, object identity or rule. Exercise both sides of the dead band.
-    for mode in [Cpu, Gpu] {
-        let mut branch = frame.clone();
-        let mut switched = PbrRenderer::default();
-        assert!(switched.set_submission_mode(mode));
-        for (mirror, d, expected) in [
-            (false, 100., 1),
-            (true, 105., 1),
-            (false, 105., 1),
-            (true, 111., 2),
-            (false, 105., 2),
-            (true, 105., 2),
-            (true, 100., 1),
-            (false, 105., 1),
-            (false, 111., 2),
-            (true, 105., 2),
-            (false, 105., 2),
-        ] {
-            branch.number += 1;
-            let items = Arc::make_mut(&mut branch.pbr_passes[0].objects);
-            items[1].source.center = Some(Vec3::Z * (3. - d));
-            items[2].reflection_plane = mirror.then_some([0., 1., 0., 0.]);
-            let mut submitted = false;
-            for _ in 0..8 {
-                if switched.draw(&mut device, shaders, &branch).unwrap() {
-                    submitted = true;
-                    break;
+    let glass = |name, radius| {
+        use falx_runtime::fileloader::{
+            material_v2::{ParamValue, ResolvedMaterialV2},
+            shader::VariantValue,
+        };
+        let mut m = ResolvedMaterialV2::default_standard_lit();
+        m.keywords
+            .insert("USE_TRANSMISSION".into(), VariantValue::Bool(true));
+        m.params.insert("transmission".into(), ParamValue::F32(0.9));
+        m.params.insert(
+            "optics_params".into(),
+            ParamValue::Vec4([0.01, 1., radius, 0.]),
+        );
+        m.effective_compile_key =
+            ResolvedMaterialV2::compute_compile_key(m.shader_uid, &m.keywords, m.render_state);
+        frame.pbr_passes[0]
+            .assets
+            .upsert_material(AssetUid::deterministic("transfer", name), Arc::new(m))
+            .uid
+    };
+    for (case, extra, affected) in [
+        ("mirror", None, 3),
+        ("lens", Some(glass("lens", 0.5)), 3),
+        ("material", Some(glass("window", 0.)), 1),
+    ] {
+        for mode in [Cpu, Gpu] {
+            let mut branch = frame.clone();
+            let mut switched = PbrRenderer::default();
+            assert!(switched.set_submission_mode(mode));
+            for (active, d, expected) in [
+                (false, 100., 1),
+                (true, 105., 1),
+                (false, 105., 1),
+                (true, 111., 2),
+                (false, 105., 2),
+                (true, 105., 2),
+                (true, 100., 1),
+                (false, 105., 1),
+                (false, 111., 2),
+                (true, 105., 2),
+                (false, 105., 2),
+            ] {
+                branch.number += 1;
+                let items = Arc::make_mut(&mut branch.pbr_passes[0].objects);
+                items[1].source.center = Some(Vec3::Z * (3. - d));
+                items[2].reflection_plane = (active && extra.is_none()).then_some([0., 1., 0., 0.]);
+                // The visible material stays opaque. Changing only the other
+                // ready tier must move the owner without changing the selected ID.
+                items[1].source.payload = frame.pbr_passes[0].objects[1].source.payload.clone();
+                if active && let Some(material) = extra {
+                    let p = Arc::make_mut(items[1].source.payload.as_mut().unwrap());
+                    let alternate = p.tiers.iter_mut().find(|t| t.level != expected).unwrap();
+                    alternate.materials = Arc::from([Some(material)]);
                 }
-                // A pending nonblocking ownership transfer leaves the old
-                // submission intact. Only the test harness drains the queue.
-                let ticket = device
-                    .queue()
-                    .submit(vec![device.encoder().finish()])
-                    .unwrap();
-                block_on(device.queue().wait(ticket)).unwrap();
+                submit_transfer(&mut device, shaders, &mut switched, &branch);
+                let report = block_on(switched.submission_report(&device)).unwrap();
+                let actual = report
+                    .selections
+                    .iter()
+                    .find(|(id, _)| id.object == 2)
+                    .unwrap()
+                    .1;
+                assert_eq!(actual, Some(expected), "{mode:?} {case}={active} d={d}");
+                assert_eq!(
+                    report.compatibility_lods,
+                    if active { affected } else { 0 },
+                    "{case} d={d}"
+                );
+                assert_eq!(report.main_shading(1).triangles, 24);
             }
-            assert!(submitted);
-            let report = block_on(switched.submission_report(&device)).unwrap();
-            let actual = report
-                .selections
-                .iter()
-                .find(|(id, _)| id.object == 2)
-                .unwrap()
-                .1;
-            assert_eq!(actual, Some(expected), "{mode:?} mirror={mirror} d={d}");
-            assert_eq!(report.compatibility_lods, if mirror { 3 } else { 0 });
-            assert_eq!(report.main_shading(1).triangles, 24);
+            // Recreate the renderer with the exact same 105 m input and mode.
+            // A lost history must not inherit the last near tier by accident.
+            let mut fresh = PbrRenderer::default();
+            assert!(fresh.set_submission_mode(mode));
+            for d in [100., 105.] {
+                branch.number += 1;
+                Arc::make_mut(&mut branch.pbr_passes[0].objects)[1]
+                    .source
+                    .center = Some(Vec3::Z * (3. - d));
+                submit_transfer(&mut device, shaders, &mut switched, &branch);
+                let selected = block_on(switched.submission_report(&device)).unwrap();
+                assert_eq!(selected.selections[1].1, Some(1));
+            }
+            submit_transfer(&mut device, shaders, &mut fresh, &branch);
+            let reset = block_on(fresh.submission_report(&device)).unwrap();
+            assert_eq!(reset.selections[1].1, Some(2));
+            println!("DRIVEN_RESET {target} {mode:?} distance=105 retained=1 fresh=2");
+            println!("DRIVEN_AUTO_TRANSFER {target} {mode:?} {case} handoff in both directions");
         }
-        println!("DRIVEN_AUTO_TRANSFER {target} {mode:?} mirror handoff in both directions");
     }
     // The third object is outside the main view. Its entry is 2, level 1
     // is configured but streaming. Change history owner, retire and restore

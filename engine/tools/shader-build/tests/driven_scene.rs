@@ -37,6 +37,10 @@ fn run(target: ShaderTarget) {
                 ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
                 ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
             ]));
+            req.variant_sets.push(std::collections::BTreeMap::from([(
+                "USE_TRANSMISSION".into(),
+                VariantValue::Bool(true),
+            )]));
         }
         req.platform = Some(
             if target == ShaderTarget::Vulkan {

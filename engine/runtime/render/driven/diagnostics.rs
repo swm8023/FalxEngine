@@ -65,6 +65,9 @@ pub struct FrameReport {
     /// Contiguous object-buffer uploads while patching a retired slot.
     pub pose_upload_calls: usize,
     pub pose_upload_bytes: u64,
+    /// Number of dirty candidate records and resulting writes on a retained slot.
+    pub cull_record_edits: usize,
+    pub cull_record_uploads: usize,
     pub ranges: Vec<super::ranges::RangeStats>,
     pub selections: Vec<(super::selection::Identity, Option<u8>)>,
 }
