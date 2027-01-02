@@ -377,6 +377,194 @@ fn run(device: WgpuDevice, target: ShaderTarget) {
     }
 }
 
+// Exercise the GBuffer attachment and depth/stencil configuration without
+// any scene data, compaction, material, or shader-generated index buffers.
+fn coplanar(device: WgpuDevice, target: ShaderTarget) {
+    use gfx::Format::*;
+    use gpu::BufferUsage as U;
+    const CODE: &str = r#"
+@shader(domain(system), hidden)
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+}
+struct G {
+    @location(0) scene: vec4f,
+    @location(1) a: vec4f,
+    @location(2) b: vec4f,
+    @location(3) c: vec4f,
+    @location(4) d: vec4f,
+}
+@vertex
+fn vertex_main(@builtin(vertex_index) i: u32) -> V {
+    let p = vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) * 2.0 - 1.0;
+    return V(vec4f(p, 0, 1), select(vec4f(0,1,0,1), vec4f(1,0,0,1), i >= 4u));
+}
+@pass(role(primitive), vertex(vertex_main), cull(none))
+@fragment
+fn fragment_main(v: V) -> G {
+    return G(v.color, v.color, v.color, v.color, v.color);
+}
+"#;
+    let vs = module(&device, target, Stage::Vertex, CODE);
+    let fs = module(&device, target, Stage::Fragment, CODE);
+    let scene = if device.capabilities().rg11b10ufloat_renderable {
+        Rg11b10Ufloat
+    } else {
+        Rgba16Float
+    };
+    let formats = [scene, Rgb10a2Unorm, Rgba8Srgb, Rgba8, Rgba8];
+    let face = gfx::StencilFaceState {
+        compare: gfx::DepthCompare::Always,
+        pass_op: gfx::StencilOp::Replace,
+        ..Default::default()
+    };
+    let pipeline = device
+        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: "equal depth export",
+            vertex: stage(&vs),
+            fragment: Some(stage(&fs)),
+            layout: &[],
+            vertex_buffers: &[],
+            colors: &formats.map(|format| gpu::ColorTarget {
+                format,
+                blend: gfx::Blend::Replace,
+            }),
+            depth: Some(gfx::DepthState {
+                format: Depth24PlusStencil8,
+                write: false,
+                compare: gfx::DepthCompare::Equal,
+                bias: Default::default(),
+                stencil: Some(gfx::StencilState {
+                    front: face,
+                    back: face,
+                    write_mask: 7,
+                    read_mask: 7,
+                }),
+            }),
+            topology: gfx::Topology::TriangleList,
+            cull: gfx::CullMode::None,
+            samples: 1,
+        })
+        .unwrap();
+    let texture = |format| {
+        device
+            .texture(gpu::TextureDesc {
+                size: [160, 90, 1],
+                dimension: gfx::Dimension::D2,
+                format,
+                usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::COPY_SRC,
+                mip_levels: 1,
+                samples: 1,
+            })
+            .unwrap()
+    };
+    let attachments = formats.map(texture);
+    let views = attachments.each_ref().map(|t| device.view(t).unwrap());
+    let colors = views.each_ref().map(|view| gpu::ColorAttachment {
+        view,
+        resolve: None,
+        load: gpu::LoadOp::Clear([0., 0., 1., 1.]),
+        store: gpu::StoreOp::Store,
+    });
+    let depth = texture(Depth24PlusStencil8);
+    let ds = device.view(&depth).unwrap();
+    let upload = |words: &[u32], usage| {
+        let data: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let buf = device
+            .buffer(data.len() as u64, usage | U::COPY_DST)
+            .unwrap();
+        device.upload_buffer(&buf, 0, &data).unwrap();
+        buf
+    };
+    let ib = upload(&[0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7], U::INDEX);
+    let args = upload(&[12, 1, 0, 0, 0], U::INDIRECT);
+    let readback = device.buffer(768 * 90, U::COPY_DST | U::MAP_READ).unwrap();
+    let mut wrong = [0; 2];
+    for i in 0..8 {
+        let mut cmd = gpu::CommandEncoder::new(device.id());
+        {
+            let _clear = cmd.render_pass(gpu::RenderPassDesc {
+                label: "initial depth",
+                colors: &[],
+                depth: Some(gpu::DepthAttachment {
+                    view: &ds,
+                    ops: Some((gpu::LoadOp::Clear(0.), gpu::StoreOp::Store)),
+                    stencil_ops: Some((gpu::LoadOp::Clear(0), gpu::StoreOp::Store)),
+                }),
+            });
+        }
+        {
+            let mut pass = cmd.render_pass(gpu::RenderPassDesc {
+                label: "overlapping quads",
+                colors: &colors,
+                depth: Some(gpu::DepthAttachment {
+                    view: &ds,
+                    ops: None,
+                    stencil_ops: Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
+                }),
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_viewport([0, 0, 160, 90]);
+            pass.set_scissor([0, 0, 160, 90]);
+            pass.set_stencil_reference(1);
+            pass.set_index_buffer(&ib, 0..48, gpu::IndexFormat::U32);
+            if i % 2 == 0 {
+                pass.draw_indexed(0..12, 0, 0..1);
+            } else {
+                pass.draw_indexed_indirect(&args, 0).unwrap();
+            }
+        }
+        // GBufferB is sRGB. Copy raw texels so no lighting, conversion or
+        // post-process stage can hide a non-red hit.
+        cmd.copy_texture_to_buffer(
+            &attachments[2],
+            &readback,
+            gpu::TextureCopy {
+                origin: [0; 3],
+                extent: [160, 90, 1],
+                mip_level: 0,
+                offset: 0,
+                bytes_per_row: 768,
+                rows_per_image: 90,
+            },
+        );
+        let ticket = device.queue().submit(vec![cmd.finish()]).unwrap();
+        let pixels = block_on(device.read_buffer(&readback, 0..768 * 90, ticket)).unwrap();
+        assert_eq!(pixels.len(), 768 * 90);
+        wrong[i % 2] += pixels
+            .chunks_exact(768)
+            .flat_map(|row| row[..640].chunks_exact(4))
+            .filter(|p| *p != [255, 0, 0, 255])
+            .count();
+        device.check().unwrap();
+    }
+    println!(
+        "COPLANAR {} direct/indirect wrong={wrong:?} per_mode=57600",
+        device.adapter_name()
+    );
+    assert_eq!(wrong, [0; 2]);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_equal_depth_export() {
+    coplanar(
+        block_on(WgpuDevice::vulkan_headless()).unwrap(),
+        ShaderTarget::Vulkan,
+    );
+}
+
+#[test]
+#[ignore = "requires DX12 and DXC"]
+fn dx12_equal_depth_export() {
+    // SAFETY: no native window or surface.
+    coplanar(
+        block_on(unsafe { WgpuDevice::dx12(None) }).unwrap(),
+        ShaderTarget::Dx12,
+    );
+}
+
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_compute_indexed_indirect() {
