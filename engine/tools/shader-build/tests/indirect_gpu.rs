@@ -398,7 +398,15 @@ struct G {
 @vertex
 fn vertex_main(@builtin(vertex_index) i: u32) -> V {
     let p = vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) * 2.0 - 1.0;
-    return V(vec4f(p, 0, 1), select(vec4f(0,1,0,1), vec4f(1,0,0,1), i >= 4u));
+    let color = select(vec4f(0,1,0,1), vec4f(1,0,0,1), (i & 4u) != 0u);
+    if i >= 8u {
+        // w = 2.5, left edge clipped. Exactly 35 columns by 44 rows.
+        let q = vec2f(-1.0 + 0.4375 * p.x, (22.0 / 45.0) * p.y);
+        // A third green quad behind both equal-depth surfaces must fail.
+        let z = select(1.25,1.875,i>=16u);
+        return V(vec4f(q * 2.5, z, 2.5), color);
+    }
+    return V(vec4f(p, 0, 1), color);
 }
 @pass(role(primitive), vertex(vertex_main), cull(none))
 @fragment
@@ -419,28 +427,61 @@ fn fragment_main(v: V) -> G {
         pass_op: gfx::StencilOp::Replace,
         ..Default::default()
     };
-    let pipeline = device
+    let build = |compare| {
+        device
+            .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+                label: "equal depth export",
+                vertex: stage(&vs),
+                fragment: Some(stage(&fs)),
+                layout: &[],
+                vertex_buffers: &[],
+                colors: &formats.map(|format| gpu::ColorTarget {
+                    format,
+                    blend: gfx::Blend::Replace,
+                }),
+                depth: Some(gfx::DepthState {
+                    format: Depth24PlusStencil8,
+                    write: false,
+                    compare,
+                    bias: Default::default(),
+                    stencil: Some(gfx::StencilState {
+                        front: face,
+                        back: face,
+                        write_mask: 7,
+                        read_mask: 7,
+                    }),
+                }),
+                topology: gfx::Topology::TriangleList,
+                cull: gfx::CullMode::None,
+                samples: 1,
+            })
+            .unwrap()
+    };
+    let pipeline = build(gfx::DepthCompare::Equal);
+    // The raw control is useful for diagnosing driver updates. Both runs
+    // use exactly the same expected color and per-pixel coverage.
+    let matched = if std::env::var_os("FALX_VERIFY_RAW_EQUAL").is_some() {
+        gfx::DepthCompare::Equal
+    } else {
+        device.matched_prepass_compare()
+    };
+    let replay = build(matched);
+    // Use the exact same rasterized Z as the shading draw. A fractional
+    // clear value alone may quantize differently on packed depth formats.
+    let pre = device
         .graphics_pipeline(&gpu::GraphicsPipelineDesc {
-            label: "equal depth export",
+            label: "clipped prepass",
             vertex: stage(&vs),
-            fragment: Some(stage(&fs)),
+            fragment: None,
             layout: &[],
             vertex_buffers: &[],
-            colors: &formats.map(|format| gpu::ColorTarget {
-                format,
-                blend: gfx::Blend::Replace,
-            }),
+            colors: &[],
             depth: Some(gfx::DepthState {
                 format: Depth24PlusStencil8,
-                write: false,
-                compare: gfx::DepthCompare::Equal,
+                write: true,
+                compare: gfx::DepthCompare::LessEqual,
                 bias: Default::default(),
-                stencil: Some(gfx::StencilState {
-                    front: face,
-                    back: face,
-                    write_mask: 7,
-                    read_mask: 7,
-                }),
+                stencil: None,
             }),
             topology: gfx::Topology::TriangleList,
             cull: gfx::CullMode::None,
@@ -477,22 +518,40 @@ fn fragment_main(v: V) -> G {
         device.upload_buffer(&buf, 0, &data).unwrap();
         buf
     };
-    let ib = upload(&[0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7], U::INDEX);
-    let args = upload(&[12, 1, 0, 0, 0], U::INDIRECT);
+    let ib = upload(
+        &[
+            0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 8, 9, 10, 10, 9, 11, 12, 13, 14, 14, 13, 15, 16,
+            17, 18, 18, 17, 19,
+        ],
+        U::INDEX,
+    );
+    let args = upload(&[12, 1, 0, 0, 0, 18, 1, 12, 0, 0], U::INDIRECT);
     let readback = device.buffer(768 * 90, U::COPY_DST | U::MAP_READ).unwrap();
-    let mut wrong = [0; 2];
-    for i in 0..8 {
+    let mut wrong = [0; 4];
+    let mut green = [0; 4];
+    for i in 0..16 {
+        let clipped = i >= 8;
         let mut cmd = gpu::CommandEncoder::new(device.id());
         {
-            let _clear = cmd.render_pass(gpu::RenderPassDesc {
+            let mut initial = cmd.render_pass(gpu::RenderPassDesc {
                 label: "initial depth",
                 colors: &[],
                 depth: Some(gpu::DepthAttachment {
                     view: &ds,
-                    ops: Some((gpu::LoadOp::Clear(0.), gpu::StoreOp::Store)),
+                    ops: Some((
+                        gpu::LoadOp::Clear(if clipped { 1. } else { 0. }),
+                        gpu::StoreOp::Store,
+                    )),
                     stencil_ops: Some((gpu::LoadOp::Clear(0), gpu::StoreOp::Store)),
                 }),
             });
+            if clipped {
+                initial.set_pipeline(&pre);
+                initial.set_viewport([0, 0, 160, 90]);
+                initial.set_scissor([0, 0, 160, 90]);
+                initial.set_index_buffer(&ib, 0..120, gpu::IndexFormat::U32);
+                initial.draw_indexed(12..30, 0, 0..1);
+            }
         }
         {
             let mut pass = cmd.render_pass(gpu::RenderPassDesc {
@@ -504,15 +563,16 @@ fn fragment_main(v: V) -> G {
                     stencil_ops: Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
                 }),
             });
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(if clipped { &replay } else { &pipeline });
             pass.set_viewport([0, 0, 160, 90]);
             pass.set_scissor([0, 0, 160, 90]);
             pass.set_stencil_reference(1);
-            pass.set_index_buffer(&ib, 0..48, gpu::IndexFormat::U32);
+            pass.set_index_buffer(&ib, 0..120, gpu::IndexFormat::U32);
             if i % 2 == 0 {
-                pass.draw_indexed(0..12, 0, 0..1);
+                pass.draw_indexed(if clipped { 12..30 } else { 0..12 }, 0, 0..1);
             } else {
-                pass.draw_indexed_indirect(&args, 0).unwrap();
+                pass.draw_indexed_indirect(&args, if clipped { 20 } else { 0 })
+                    .unwrap();
             }
         }
         // GBufferB is sRGB. Copy raw texels so no lighting, conversion or
@@ -532,18 +592,32 @@ fn fragment_main(v: V) -> G {
         let ticket = device.queue().submit(vec![cmd.finish()]).unwrap();
         let pixels = block_on(device.read_buffer(&readback, 0..768 * 90, ticket)).unwrap();
         assert_eq!(pixels.len(), 768 * 90);
-        wrong[i % 2] += pixels
+        green[usize::from(clipped) * 2 + i % 2] += pixels
             .chunks_exact(768)
             .flat_map(|row| row[..640].chunks_exact(4))
-            .filter(|p| *p != [255, 0, 0, 255])
+            .filter(|p| *p == [0, 255, 0, 255])
+            .count();
+        wrong[usize::from(clipped) * 2 + i % 2] += pixels
+            .chunks_exact(768)
+            .flat_map(|row| row[..640].chunks_exact(4))
+            .enumerate()
+            .filter(|(index, p)| {
+                let inside = index % 160 < 35 && (23..67).contains(&(index / 160));
+                let expected = if !clipped || inside {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                *p != expected
+            })
             .count();
         device.check().unwrap();
     }
     println!(
-        "COPLANAR {} direct/indirect wrong={wrong:?} per_mode=57600",
+        "COPLANAR {} matched={matched:?} full+clipped direct/indirect wrong={wrong:?} green={green:?} per_mode=57600",
         device.adapter_name()
     );
-    assert_eq!(wrong, [0; 2]);
+    assert_eq!(wrong, [0; 4]);
 }
 
 #[test]

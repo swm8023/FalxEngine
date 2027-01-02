@@ -41,6 +41,14 @@ GPU 持有上帧的实际档时，同步切到 CPU 会返回 `false`。此时在
 
 `set_hiz(true)` 允许在有可复用预深度时开启[双阶段遮挡](../../../engine/runtime/render/driven/hiz.rs)。常规 Z 清值为 1，层次取最大值并保留奇数边缘。历史只推迟疑似遮挡项，保留待复查子树。本帧首批深度重建层次，重新检查后先补深度和速度，再让依赖完整深度的灯光及主色消费并集。首帧、帧号不连续、视图投影矩阵或分辨率变化时跳过预测。当前实现移动镜头也会失效。没有可靠的预深度或采样能力时保留常规绘制。帧槽可复用查询形状和候选缓冲。复用时重新绑定本帧的两份深度层次、投影参数和补绘命令，仍运行两轮测试。
 
+### 复用完整预深度
+
+[GBuffer 和 Forward 的管线键](../../../engine/runtime/render/shader/index.rs)仍以 `Equal` 标明复用预深度。完成所有补绘后，若每个待着色样本都按相同变换、覆盖和裁剪写过预深度，则常规 Z 的最小深度 D 满足 D ≤ z。此时测试 z ≤ D 与测试 z = D 等价。
+
+Windows Vulkan 适配器 `8086:7D67` 上，驱动 32.0.101.8724 复现了硬件 `Equal` 下共面最后写入不稳定的问题。[设备选择](../../../engine/runtime/rhi/wgpu/wgpu_device.rs)按后端及该 PCI 型号限定兼容处理，不按驱动版本判断。[管线构建](../../../engine/runtime/render/shader/pipeline_cache.rs)仅在复用完整预深度的单采样只读 `deferred` 和 `forward_opaque` 上允许等价的 `LessEqual`，排除透明、顶点偏移与像素深度偏移。不能将该比较用于任意深度附件、缺少预通过的对象或只完成首批的预深度。
+
+[原生对照](../../../engine/tools/shader-build/tests/indirect_gpu.rs)检查全屏和视口边缘的直接、间接重叠图元，同时检查后方图元被遮住。仅在诊断驱动差异时设置 `FALX_VERIFY_RAW_EQUAL=1` 重放该测试中的原始物理比较，像素判据相同。
+
 ## 核对实际工作量
 
 在提交后按需调用 `submission_report(device)`。按 `view_key` 用 [FrameReport::main_shading](../../../engine/runtime/render/driven/diagnostics.rs) 统计一次主色。每条非空命令贡献 `indexCount × instanceCount / 3`，排除阴影、镜面、透明、深度和速度。`uploaded_bytes` 记录选档及可见性相关上传，`lod_uploaded_bytes` 单列其中的选档部分。`patched_poses` 是更新的候选姿态数，包含同一实例各个档。`pose_upload_calls` 与 `pose_upload_bytes` 单列复用时的对象常量上传，纹理等另计。

@@ -893,6 +893,10 @@ impl gpu::Device for WgpuDevice {
             })
     }
 
+    fn matched_prepass_compare(&self) -> gfx::DepthCompare {
+        self.matched_prepass_compare
+    }
+
     fn capabilities(&self) -> gpu::Capabilities {
         let limits = &self.limits;
         let features = self.enabled_features;

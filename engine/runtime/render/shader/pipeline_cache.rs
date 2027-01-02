@@ -611,7 +611,23 @@ impl PipelineCache {
         let depth = key.depth.map(|format| gfx::DepthState {
             format,
             write: key.depth_write,
-            compare: key.depth_compare,
+            // Keep Equal in PipelineKey. For an invariant surface that
+            // participated in the completed min-depth pass, D <= z for
+            // every covered sample. Thus z <= D iff z == D. This does not
+            // hold for a custom pass, depth offset or changed coverage.
+            compare: if key.reuse_depth
+                && key.depth_compare == gfx::DepthCompare::Equal
+                && !key.depth_write
+                && key.samples == 1
+                && matches!(variant.role.as_str(), "deferred" | "forward_opaque")
+                && !variant.capabilities.has_pdo
+                && !variant.capabilities.has_wpo
+                && !variant.capabilities.is_transparent
+            {
+                device.matched_prepass_compare()
+            } else {
+                key.depth_compare
+            },
             bias: if is_shadow {
                 gfx::DepthBias {
                     constant: 2,

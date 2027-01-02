@@ -902,6 +902,11 @@ pub struct IndirectLimits {
 pub trait Device {
     fn id(&self) -> DeviceId;
     fn capabilities(&self) -> Capabilities;
+    /// Physical test for an Equal pass that replays the completed, matching
+    /// min-depth prepass. Never use this for arbitrary Equal draws.
+    fn matched_prepass_compare(&self) -> super::gfx::DepthCompare {
+        super::gfx::DepthCompare::Equal
+    }
     fn indirect_limits(&self) -> Option<IndirectLimits> {
         None
     }

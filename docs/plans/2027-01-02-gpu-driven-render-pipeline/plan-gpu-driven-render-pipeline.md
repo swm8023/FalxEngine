@@ -341,14 +341,14 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 9: 追踪冻结帧与光栅化次序
 
 **Files:**
-- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`、`engine/assets/shaders/include/gbuffer.wesl`、`engine/assets/shaders/include/passes.wesl`、`engine/runtime/rhi/wgpu/gpu_device.rs`
+- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`、`engine/assets/shaders/include/gbuffer.wesl`、`engine/assets/shaders/include/passes.wesl`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/render/shader/pipeline_cache.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/rhi/wgpu/wgpu_device.rs`
 - Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`、`engine/tools/shader-build/tests/indirect_gpu.rs`
 
 **Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
 
 - [x] **Step 1:** 从已推送的 `045351f` 开始。仅把源文件复制到既有验证目录。按 Task 8 的 `driven_scene`、`driven_verify::project` 入口，分离三路重复性和冻结后的差异点，保留关闭细筛与打开细筛的独立对照。诊断组不计入流水帧时。
-- [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。 用相同深度的双层索引图元验证五附件下全屏和视口边缘裁切时的直接、间接顺序，隔离对象、Compute 和材质。
-- [ ] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
+- [x] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。 用相同深度的双层索引图元验证五附件下全屏和视口边缘裁切时的直接、间接顺序，隔离对象、Compute 和材质。 在复现故障的 Windows Vulkan 适配器上校验完整预通过后的等价比较，保留一般 Equal，检查相同覆盖和更远图元拒绝。
+- [x] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
 
 **冻结诊断入口。** 在 Task 8 的实景命令上同时指定 `FALX_VERIFY_SMOKE=1` 与 `FALX_VERIFY_TRACE=1`。按 A、B、仅 Instance 的 C、含 Cluster 的 C、含 Cluster 与 Hi-Z 的 C 各自重复建相同输入并抓取主色、BaseColor、主深度和可采阴影。诊断像素按屏幕中心列出候选三角形，不能以 CPU 浮点交点代替实际遮挡结果。初始 DX12 College 各自重复均为零差异，后四路相对 A 主色依次为 4、6、12、12 像素，BaseColor 依次为 4、4、5、5，主深度逐位相同。保留失败结果继续定位。
 
@@ -365,6 +365,14 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **片元身份诊断。** 在临时着色器副本中，仅在 `pack_gbuffer` 后写入标记，`gb_b.rg` 各表示对象槽号的 5 位，B 表示正反面。固定 Intel Vulkan、`driven_verify::legacy_repeatability`，通道阈值不变。College A/A 主色 21、标记 21，(231,8) 深度同为 0.99434394，标记 (72,215,232)→(96,215,232)。CPU 候选为实体 4294967233 与 4294967234、相同 `0418bbb4` 几何与 `mi_blackthames_ceiling001_b161e21f`，三角形 102、107。Rain A/A 主色 49、标记 4，(414,341) 深度同为 0.99815935，标记 (219,40,0)→(219,40,232)，同一对象正反面变化。附近几何 `9ba49231` 对应 Masked 双面 `potted_plant_01_leaves`，cutoff 0.32。前者证实对象槽变化，后者证实朝向变化。每个视图的标记和主色在独立提交取得，不逐像素推断两帧命中同一图元。
 
 另在副本试验非正 w 丢弃，原始 A/A 主色与基础色在 College 仍有 17、6 个超差像素，Rain 仍有 49、55。两项诊断均移除，原始 `passes.wesl` 和临时副本的 SHA-256 同为 `D15F9827F037112AAF567A5349B0FB573B99917E01C51313D74A6B19F1B51FDB`。
+
+**硬件深度比较复现与限定。** 将五附件测试扩展到 160×90 视口，取左界裁切后 35×44 的两个重合四边形，先写预深度，再按绿、红顺序着色，直接和间接各重复 4 次。索引显式包含全局顶点号，避免把 DXIL 中的顶点号是否包含基顶点当作测试条件。初版用非零基顶点派生测试几何，两个 DX12 设备各有 51,440 个像素不符，等于四帧的背景像素数，已改用第二段 firstIndex=12、baseVertex=0。负基顶点与非零首索引的实际 VB 读取继续由 Compute 生成参数的测试单独验证。
+
+Intel Vulkan 旧 `Equal` 下直接/间接错误绿色像素 2,181/1,627。去掉模板、改为两次直接绘制、改成完全位于视口内的小矩形、改为 32 位浮点深度分别仍有错误。排除材质、场景顺序及计算 Shader 后，单改物理深度比较为 `LessEqual` 或 `GreaterEqual` 则归零。只在完整的最小深度预通过后，对所有按相同覆盖重画的片元才有 D ≤ z，因此硬件判断 z ≤ D 与 z = D 等价。不能使用 `GreaterEqual`，因为后方样本也会通过。逻辑键保持 `Equal`。物理兼容处理限 Windows Vulkan 的 `8086:7D67`、单样本只读、复用预深度、无 WPO/PDO 的不透明 Forward 和 Deferred。通用比较、其它卡和所有其它 Pass 不变。
+
+最终加入更远的第三层绿色遮挡反例。运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test indirect_gpu --test driven_scene --no-fail-fast -- --include-ignored --nocapture --test-threads=1`，Intel 6 项通过，共面样本每次 1,575 红、0 绿。RTX 两种后端的独立 RHI 4 项也通过。在同一个测试程序仅加 `FALX_VERIFY_RAW_EQUAL=1` 并运行 `vulkan_equal_depth_export`，Intel 原始比较仍报 2,430/558 个错误绿色像素并返回非零。该变量只作用于原生小样本。正常配置两张卡、两个后端的直接与间接绘制对全屏、裁切区和背景共四组各 57,600 像素，均无错误。Intel Vulkan 两个原始实景 `driven_verify::legacy_repeatability` 的主色与基础色 A/A 及各自热重放都归零，主深度不变。
+
+**原场景通过。** 原样恢复着色器后，Intel Vulkan 的 `college-office` 与 `after-the-rain` 分别用 Task 12 的完整 `driven_verify::project` 重新运行。保持 1280×720 与原画质，两者均通过。除原始 A/A 外，冻结输入的 B/B、仅实例、跨 Mesh 细筛、双阶段 Hi-Z 及相对 A 的全部严格断言通过。异常仍可由上文的物理比较控制组独立复现。
 
 ### Task 10: 动态增量与合并计算
 
@@ -553,3 +561,33 @@ PA2373 运行 Android API 34，`adb shell cmd gpu vkjson` 返回 Mali-G710 MC10�
 | Android Vulkan C+H | 74/74 | —/—/4094.9/6919.4 | 32.2/—/1059.9/1520.6/1689.8 | 459.1/889.0/1429.8 |
 
 上述 PA2373 的探针 SHA-256 为 `71FC77FCBA0481575E17DED6B816EDE86FE7A6FFCFA046F8B4CDC130E09770C3`，运行后清理本次独占设备目录。移动组 C 的中位数比 C+F 低 4.32 ms，C+H 又比 C+F 高 6.69 ms。C 的主色为整模实例，细筛两组仍有 4 条非空间接命令、86,016 个三角形。可见 IB 逻辑读写估算仍为 2,064,384 B，不代表物理带宽。原轨迹上 B 耗时高于 A，C 三组均低于 A。
+
+#### 每帧位置均变化的补测
+
+同样 8,192 个对象、8 个 Cell、每 8 个成员移动一个，固定画质、镜头和 LOD。原命令额外设置 `FALX_VERIFY_UNIQUE_POSES=1`，保留原组作为基线，另取每帧 Z 为 `(frame.number % 97) × 0.0001 / 97` 的组。64 帧内位置不重复。三条 GPU 路径在测量结尾均断言有实际候选上传。设备端用 `adb shell env FALX_VERIFY_UNIQUE_POSES=1 <独占目录>/driven_probe`。PA2373 探针 SHA-256 为 `52C34ACDB555947B4E97A00EB0F087C8E3BB3D98210AFCA3DCCCCA81160DDD92`，通过且清理。C、C+F、C+H 末帧确有 4,096、4,096、6,144 条剔除记录变化，分别执行 2、8、12 次上传。C 24.27/27.52 ms，相对原轨迹的 21.02/25.07 ms 一并保留。两次运行不能将所有差值单独归因于传输。无物理带宽计数。
+
+#### PA2373 连续移动 实例压力
+
+| GPU 与实例数 / Cell 数 / 移动间隔 | 模式 | 中位数 3 轮（ms） | P95 3 轮（ms） | 含排空均时 3 轮（ms） | 峰值剔除页（B） |
+| --- | --- | --- | --- | --- | ---: |
+| Android Vulkan 8192/8/8 | A | 80.28/80.90/81.11 | 83.57/84.17/83.10 | 85.92/86.29/86.06 | 0 |
+| Android Vulkan 8192/8/8 | B | 103.14/102.42/102.06 | 107.08/104.20/104.30 | 108.05/107.11/106.95 | 0 |
+| Android Vulkan 8192/8/8 | C | 24.47/23.65/24.27 | 27.84/25.11/27.52 | 25.30/23.94/24.76 | 4129312 |
+| Android Vulkan 8192/8/8 | C+F | 28.43/27.91/27.68 | 29.90/32.22/31.15 | 29.23/29.33/28.70 | 20646784 |
+| Android Vulkan 8192/8/8 | C+H | 33.58/33.58/33.49 | 35.00/35.53/46.01 | 34.89/34.79/35.54 | 36475200 |
+
+对三轮中位数取中位数，以下为耗时变化百分比，负值代表耗时下降。
+
+| GPU 与规模 | B/A | C/A | C/B |
+| --- | ---: | ---: | ---: |
+| Android Vulkan 8192/8/8 | 26.6 | -70.0 | -76.3 |
+
+以下为移动组的阶段观测，单位 µs。
+
+| 后端与模式 | Pass 覆盖 | CPU 段筛 / 排序 / 编码 / 提交 | GPU 选档 / 实例 / Count / Scan / Scatter | GPU Hi-Z / 预深度速度 / 主色 |
+| --- | --- | --- | --- | --- |
+| Android Vulkan A | 4/4 | —/—/753.4/404.0 | —/—/—/—/— | —/843.6/721.8 |
+| Android Vulkan B | 4/4 | 192.4/800.2/778.6/5117.8 | —/—/—/—/— | —/828.6/756.8 |
+| Android Vulkan C | 7/7 | —/—/828.7/2661.7 | 28.4/3538.7/—/—/— | —/1108.5/1490.1 |
+| Android Vulkan C+F | 29/29 | —/—/1993.3/4253.8 | 13.3/—/195.5/1621.0/1788.4 | —/976.0/1426.9 |
+| Android Vulkan C+H | 74/74 | —/—/3560.7/6532.2 | 70.5/—/1119.3/1521.8/1803.4 | 469.6/970.1/1424.0 |

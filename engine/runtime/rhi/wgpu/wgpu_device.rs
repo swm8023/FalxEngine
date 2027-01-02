@@ -19,6 +19,7 @@ pub struct WgpuDevice {
     timeline: gpu_device::Timeline,
     failure: Arc<Mutex<Option<String>>>,
     adapter: String,
+    matched_prepass_compare: gfx::DepthCompare,
     transient_attachments: bool,
     load_op_dont_care: bool,
     #[cfg(feature = "profiler")]
@@ -456,6 +457,18 @@ impl WgpuDevice {
             timeline,
             failure,
             adapter: adapter_name,
+            // On this Windows Vulkan device even two identical indexed
+            // quads can lose the last writer with fixed-function Equal.
+            // See indirect_gpu::vulkan_equal_depth_export. Other devices
+            // and all general Equal pipeline descriptors remain untouched.
+            matched_prepass_compare: if cfg!(windows)
+                && info.backend == wgpu::Backend::Vulkan
+                && (info.vendor, info.device) == (0x8086, 0x7d67)
+            {
+                gfx::DepthCompare::LessEqual
+            } else {
+                gfx::DepthCompare::Equal
+            },
             transient_attachments: info.transient_saves_memory == Some(true),
             load_op_dont_care: !cfg!(target_arch = "wasm32"),
             #[cfg(feature = "profiler")]
