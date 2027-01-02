@@ -22,7 +22,7 @@ use falx_runtime::{
     foundation::{CameraPose, Error, Result, WorldId, ensure, math::Vec3},
     gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
     input::InputState,
-    render::{LightingPath, RenderQualitySettings, compute_world_aabb},
+    render::{LightingPath, RenderQualitySettings, SunCascades, compute_world_aabb},
     scene::{
         MeshDescriptors, MeshRenderer, Pose, WorldBounds, WorldTransform,
         components::MeshDefinition,
@@ -402,7 +402,7 @@ struct BackendSyncPayload {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_sync_backend() -> i32 {
     let res = (|| -> Result<Vec<u8>> {
-        let payload: BackendSyncPayload = serde_json::from_slice(&runtime::take_input())
+        let mut payload: BackendSyncPayload = serde_json::from_slice(&runtime::take_input())
             .map_err(|e| Error(format!("invalid backend sync payload: {e}")))?;
         let files = authoring_files(payload.files.unwrap_or_default(), payload.behavior_schemas)?;
         let model_updates: Vec<_> = files
@@ -424,6 +424,17 @@ pub fn editor_sync_backend() -> i32 {
         EDITOR.with(|e| -> Result<()> {
             let mut ed = e.borrow_mut();
             let previous_limit = ed.project.settings.max_lights;
+            let previous_sun = ed.project.settings.sun_cascades;
+            // A late mutation receipt must not apply or acknowledge the newer
+            // local file. Save receipts below acknowledge only submitted hashes.
+            use crate::service::RENDER_SETTINGS_PATH as RENDER;
+            let pending_render = ed.render_settings_dirty();
+            let render_update = payload.updated_files.as_mut().and_then(|u| u.remove(RENDER));
+            let updated_settings = render_update
+                .as_ref()
+                .filter(|_| !pending_render)
+                .map(|content| falx_build::project::RenderSettings::parse(content.as_bytes()))
+                .transpose()?;
             if payload.partial {
                 let pending = ed.pending_file_sync();
                 let dirty = pending
@@ -459,15 +470,19 @@ pub fn editor_sync_backend() -> i32 {
                 for (path, content) in updated {
                     if path.ends_with(".mesh.toml") {
                         ed.project.registry.add_model(&path, content.as_bytes())?;
-                    } else if path == "settings/render.toml" {
-                        ed.project.settings =
-                            falx_build::project::RenderSettings::parse(content.as_bytes())?;
                     }
                     ed.project.set_file(path, content.into_bytes());
                 }
             }
+            if let (Some(settings), Some(content)) = (updated_settings, render_update) {
+                ed.project.settings = settings;
+                ed.project.set_file(RENDER.into(), content.into_bytes());
+                ed.acknowledge_file(RENDER);
+            }
             for path in &payload.acknowledge_files {
-                ed.acknowledge_file(path);
+                if path != RENDER || !pending_render {
+                    ed.acknowledge_file(path);
+                }
             }
             // Partial rescan and full project refresh can both change render.toml.
             // Use the accepted settings, including any locally pending edits.
@@ -475,6 +490,15 @@ pub fn editor_sync_backend() -> i32 {
                 runtime::with(|s| {
                     for pipeline in s.app.pipelines.values_mut() {
                         pipeline.max_lights = ed.project.settings.max_lights;
+                    }
+                });
+            }
+            let sun = ed.project.settings.sun_cascades;
+            if previous_sun != sun {
+                runtime::with(|s| s.set_sun_cascades(sun))?;
+                MAPS.with(|m| {
+                    if let Some(tx) = m.borrow_mut().as_mut().and_then(|m| m.changes.as_mut()) {
+                        tx.external_sun_change();
                     }
                 });
             }
@@ -645,7 +669,7 @@ pub fn editor_undo() -> i32 {
     if MAPS.with(|m| m.borrow().is_none()) {
         return runtime::result(EDITOR.with(|e| e.borrow_mut().undo()));
     }
-    map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), false)))
+    map_history(false)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -653,7 +677,7 @@ pub fn editor_redo() -> i32 {
     if MAPS.with(|m| m.borrow().is_none()) {
         return runtime::result(EDITOR.with(|e| e.borrow_mut().redo()));
     }
-    map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), true)))
+    map_history(true)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -2213,6 +2237,10 @@ fn build_asset_preview_scene(
     }
 }
 
+#[cfg(all(test, windows, feature = "native-editor"))]
+#[path = "sun_cascades_tests.rs"]
+mod sun_cascades_tests;
+
 #[cfg(test)]
 mod payload_tests {
     use super::*;
@@ -2526,6 +2554,23 @@ fn map_edit(
     })
 }
 
+fn map_history(redo: bool) -> i32 {
+    map_json(|m, s| {
+        let tx = m.tx()?;
+        EDITOR.with(|e| -> Result<()> {
+            let mut editor = e.borrow_mut();
+            let before = editor.project.settings.sun_cascades;
+            tx.history(&mut s.app, Some(&mut editor), redo)?;
+            let sun = editor.project.settings.sun_cascades;
+            if before != sun {
+                s.set_sun_cascades(sun)?;
+            }
+            Ok(())
+        })?;
+        Ok(json!({"dirty":tx.dirty(),"undo":tx.undo_len()}))
+    })
+}
+
 #[derive(Deserialize)]
 struct MapBootstrap {
     project_id: String,
@@ -2554,8 +2599,20 @@ pub fn editor_map_open() -> i32 {
             },
             None,
         )?;
+        // Validate a new project before retiring the previous Map and its history.
+        let replacement = info
+            .settings
+            .map(|payload| {
+                let files = authoring_files(payload.files, payload.behavior_schemas)?;
+                DirectoryProject::from_bootstrap(payload.registry, files)
+            })
+            .transpose()?;
         let mut restore_pose = None;
         if let Some(old) = slot.as_mut() {
+            ensure(
+                replacement.is_none() || !EDITOR.with(|e| e.borrow().render_settings_dirty()),
+                "渲染设置有未保存的修改，请先保存或撤销",
+            )?;
             ensure(
                 !old.changes.as_ref().is_some_and(EditorChanges::dirty),
                 "unsaved Map changes",
@@ -2591,14 +2648,13 @@ pub fn editor_map_open() -> i32 {
         let mut default_font = info
             .default_font
             .or_else(|| EDITOR.with(|e| e.borrow().project.manifest.default_font));
-        if let Some(payload) = info.settings {
-            let files = authoring_files(payload.files, payload.behavior_schemas)?;
-            let project = DirectoryProject::from_bootstrap(payload.registry, files)?;
+        if let Some(project) = replacement {
             default_font = project.manifest.default_font;
             runtime::set_lighting_path(project.settings.lighting_path);
             let mut editor = Editor::new(project);
             editor.acknowledge_save();
-            runtime::with(|s| {
+            runtime::with(|s| -> Result<()> {
+                s.set_sun_cascades(editor.project.settings.sun_cascades)?;
                 // The root document is intentionally sparse. After a successful
                 // rescan, even a profile used only by a cold child may have
                 // changed under its UID. Reacquire it on first demand.
@@ -2616,7 +2672,8 @@ pub fn editor_map_open() -> i32 {
                     pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
                     pipeline.max_lights = editor.project.settings.max_lights;
                 }
-            });
+                Ok(())
+            })?;
             EDITOR.with(|e| *e.borrow_mut() = editor);
             LOADED_ASSET_KEYS.with(|k| k.borrow_mut().clear());
             TEXTURE_VARIANTS.with(|v| v.borrow_mut().clear());
@@ -2661,6 +2718,10 @@ enum MapOperation {
     },
     Next,
     Status,
+    SetSunCascades {
+        token: String,
+        value: Value,
+    },
     Component {
         path: Vec<u32>,
         key: String,
@@ -2792,9 +2853,34 @@ pub fn editor_map_command() -> i32 {
                     .changes
                     .as_ref()
                     .ok_or_else(|| Error("Map is not ready".into()))?;
+                let writable = m.play.is_none() && !m.read_only && tx.sun_writable(app);
+                let sun = EDITOR.with(|e| e.borrow().project.settings.sun_cascades);
+                // Keep the shortest round-tripping f32 text in the controls.
+                // Building a Value directly would widen 0.1 to 0.10000000149011612.
+                let sun: Value = serde_json::to_string(&sun)
+                    .and_then(|text| serde_json::from_str(&text))
+                    .map_err(|e| Error(e.to_string()))?;
                 return Ok(json!({"dirty":tx.dirty(),"revision":tx.base().revision,
+                    "sunCascades":{"value":sun, "token":tx.sun_token(),
+                        "activeCount":s.main_sun_cascades(),"writable":writable},
                     "map":tx.base().map,"undo":tx.undo_len()>0,"redo":tx.can_redo(),
                     "play":m.play.is_some(),"awaiting":tx.pending_returns()}));
+            }
+            MapOperation::SetSunCascades { token, value } => {
+                ensure(!m.read_only, "只读工程不可编辑级联阴影")?;
+                let tx = m.tx()?;
+                // Commands replace a full request. Boot's missing-key defaults
+                // must not erase distance and overlap on a count-only message.
+                ensure(
+                    ["count", "distance", "overlap"]
+                        .into_iter()
+                        .all(|key| value.get(key).is_some()),
+                    "级联阴影设置不完整",
+                )?;
+                let value: SunCascades =
+                    serde_json::from_value(value).map_err(|e| Error(e.to_string()))?;
+                EDITOR.with(|e| tx.set_sun_cascades(app, &mut e.borrow_mut(), &token, value))?;
+                s.set_sun_cascades(value)?;
             }
             MapOperation::Component { path, key, value } => {
                 m.tx()?.component(app, path, &key, true, |field| {

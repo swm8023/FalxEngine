@@ -21,12 +21,14 @@ import {
 } from "@/core/types";
 import "@/styles/renderSettings.css";
 import { showVolume } from "./volume/workspace";
+import { DEFAULT_SUN_CASCADES, SunCascadesSettings } from "./SunCascadesSettings";
 
 export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
-  const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch } =
+  const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch, isReadOnly, playStatus } =
     useEditorStore();
   const {
     lightingPath,
+    sunCascades: sun,
     postProcess: settings,
     postProcessDefaults: defaults,
     postProcessBypass: bypass,
@@ -39,6 +41,14 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const previewing = useRef(false);
   const current = preview ?? settings;
   const close = useWorkbenchStore((s) => s.setRegionOpen);
+  const maps = bridge?.maps;
+  const editing = ready && playStatus === "editing";
+  const sunDisabled = !editing || !maps || !sun?.writable || isReadOnly;
+
+  useEffect(() => {
+    if (!editing || !maps || !sun) return;
+    return maps.watchSunCascades(sun, syncFromBridge, report);
+  }, [editing, maps, projectEpoch, activeTabId, sun?.token, sun?.activeCount, sun?.writable, syncFromBridge]);
 
   useEffect(() => {
     setWarning(null);
@@ -198,6 +208,23 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
           </div>
         )}
       </div>
+
+      <SunCascadesSettings
+        value={sun?.value ?? DEFAULT_SUN_CASCADES}
+        activeCount={editing ? sun?.activeCount ?? null : null}
+        resetKey={`${projectEpoch}:${sun?.token ?? ""}`}
+        disabled={sunDisabled}
+        onCommit={value => {
+          if (sunDisabled || !maps || !sun) return;
+          try {
+            maps.setSunCascades(sun.token, value);
+            syncFromBridge();
+            report(null);
+          } catch (err) {
+            report((err as Error).message);
+          }
+        }}
+      />
 
       <div className="pp-status">
         <div className="pp-status-title">

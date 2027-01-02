@@ -287,6 +287,21 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 编辑器面板、撤销和保存仍待接入。本轮没有启动整包、窗口或云服务，也没有在真机上复测 Android 生命周期、多级画面或帧耗。
 
+#### 级联阴影编辑器与保存
+
+[渲染设置面板](../../engine/editor/ui/src/panels/RenderSettingsPanel.tsx)已接入[地图会话](../../engine/editor/ui/src/core/mapClient.ts)。工程请求控制级数、距离和过渡比例。主相机的实际级数独立刷新，降级不改写工程，刷新读数保留尚未提交的数值草稿。无地图、只读和 Play 状态下禁止编辑。[宿主](../../engine/editor/web/editor_web.rs)在已借用的 `BrowserState` 上应用请求并读取上次提交结果。
+
+[撤销和重做](../../engine/editor/service/editor_changes.rs)与地图共用历史。文件内容由工程保存，单独调整阴影无需提交地图行。第一次创建 `settings/render.toml` 后立即撤销可以恢复文件缺失状态。与后处理或外部修改交错时，保留其他设置及未知键。过期的世界或设置版本不能覆盖当前编辑。
+
+| 主管复测 | 结果与覆盖范围 |
+| --- | --- |
+| Rust 编辑器与编译 | Release 下 `native-editor` 定向 11 项和完整 91 项均通过，前者包含在后者内。Web 与 Windows 编辑器编译、前端类型检查通过 |
+| [地图与文件往返](../../engine/editor/web/sun_cascades_tests.rs) | 合成工程经过实际地图会话，四级请求经撤销、重做、临时 TOML 写入、读回、哈希确认和重载后仍为四级。旧工程恢复单级，非法输入、部分同步、未保存冲突与延迟回执检查通过 |
+| [控件、面板与地图交互](../../engine/editor/ui/src/panels/SunCascadesSettings.test.mjs) | 与地图层级回归共 16 项通过。Rust 无 GPU 时读数为 `null`，前端用模拟响应验证无阴影和实际 1、2、4 级显示、草稿与轮询生命周期 |
+| [保存顺序](../../engine/editor/ui/src/core/wasmBridge.ts) | 另用生产前端桥和工程客户端，模拟运行时及 HTTP 响应。新建、更新、删除、混合地图修改、文件冲突、地图提交失败重试共六组通过。文件冲突保留本地修改，地图提交失败后重试没有重复上传已确认的文件 |
+
+临时文件往返与前端请求顺序分别验证。生产 HTTP 端点、真实编辑器视口读数、Web 整包和 Android 多级画面仍待实测。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

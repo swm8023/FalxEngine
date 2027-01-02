@@ -10,6 +10,7 @@ use falx_runtime::{
     ecs::WorldInstanceId,
     fileloader::world_format::cell_codec::Purpose,
     foundation::WorldId,
+    render::SunCascades,
     scene::{
         hierarchy,
         streaming::edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
@@ -190,6 +191,7 @@ pub struct EditorChanges {
     instance: WorldInstanceId,
     readonly: bool,
     serial: u64,
+    sun_version: u64,
     dirty: BTreeMap<Vec<u32>, Patch>,
     // Original file for a detached placement, retained through the queued
     // return. Cell instance numbers never escape the World.
@@ -211,6 +213,7 @@ struct Batch {
     rows: Vec<Patch>,
     volumes: Vec<volume::Change>,
     post: Option<Box<PostEdit>>,
+    sun: Option<Box<SunEdit>>,
     material: Option<Box<MaterialEdit>>,
 }
 
@@ -261,13 +264,46 @@ impl MaterialEdit {
 
 /// A project baseline is edited alongside scene and Profile commands. Preserve
 /// the exact original text (or absence), including any tool-specific settings.
+struct SunEdit {
+    before: (SunCascades, Option<Vec<u8>>),
+    after: (SunCascades, Option<Vec<u8>>),
+}
+
+impl SunEdit {
+    fn apply(&self, editor: &mut Editor, forward: bool) -> Result<()> {
+        let project = &mut editor.project;
+        let (from, to) = if forward {
+            (&self.before, &self.after)
+        } else {
+            (&self.after, &self.before)
+        };
+        ensure(project.settings.sun_cascades == from.0, "过期的级联阴影修改")?;
+        let current = project.files.get(RENDER_SETTINGS_PATH);
+        let mut settings = project.settings.clone();
+        settings.sun_cascades = to.0;
+        let bytes = if current == from.1.as_ref() {
+            // Restore the exact source (including absence) when nothing else changed.
+            to.1.clone()
+        } else {
+            Some(settings.with_sun_cascades_bytes(current.map(Vec::as_slice))?)
+        };
+        project.settings = settings;
+        if let Some(bytes) = bytes {
+            project.set_file(RENDER_SETTINGS_PATH.into(), bytes);
+        } else {
+            project.remove_file(RENDER_SETTINGS_PATH);
+        }
+        Ok(())
+    }
+}
+
 struct PostEdit {
     before: (RenderQualitySettings, Option<Vec<u8>>),
     after: (RenderQualitySettings, Option<Vec<u8>>),
 }
 
 impl PostEdit {
-    const PATH: &'static str = "settings/render.toml";
+    const PATH: &'static str = RENDER_SETTINGS_PATH;
 
     fn apply(
         &self,
@@ -326,6 +362,7 @@ impl EditorChanges {
             base,
             readonly,
             serial: 0,
+            sun_version: 0,
             models: BTreeMap::new(),
             dirty: BTreeMap::new(),
             origins: BTreeMap::new(),
@@ -345,6 +382,56 @@ impl EditorChanges {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+
+    pub fn sun_token(&self) -> String {
+        format!("{}:{}", self.instance.0, self.sun_version)
+    }
+
+    pub fn sun_writable(&self, app: &Application) -> bool {
+        self.live(app).is_ok()
+    }
+
+    /// An accepted external replacement supersedes only the edits for these keys.
+    pub fn external_sun_change(&mut self) {
+        self.undo.retain(|batch| batch.sun.is_none());
+        self.redo.retain(|batch| batch.sun.is_none());
+        self.sun_version += 1;
+    }
+
+    pub fn set_sun_cascades(
+        &mut self,
+        app: &Application,
+        editor: &mut Editor,
+        token: &str,
+        value: SunCascades,
+    ) -> Result<()> {
+        self.live(app)?;
+        ensure(token == self.sun_token(), "级联阴影设置已更新，请重新编辑")?;
+        value.validate()?;
+        let project = &editor.project;
+        let old = project.settings.sun_cascades;
+        if old == value {
+            return Ok(());
+        }
+        let mut settings = project.settings.clone();
+        settings.sun_cascades = value;
+        let original = project.files.get(RENDER_SETTINGS_PATH);
+        let bytes = settings.with_sun_cascades_bytes(original.map(Vec::as_slice))?;
+        let edit = Box::new(SunEdit {
+            before: (old, original.cloned()),
+            after: (value, Some(bytes)),
+        });
+        edit.apply(editor, true)?;
+        self.commit_gesture();
+        self.undo.push(Batch {
+            sun: Some(edit),
+            ..Default::default()
+        });
+        self.redo.clear();
+        self.sun_version += 1;
+        Ok(())
+    }
+
     pub fn dirty(&self) -> bool {
         !self.dirty.is_empty()
     }
@@ -825,6 +912,14 @@ impl EditorChanges {
         }) else {
             return Ok(());
         };
+        if let Some(sun) = &batch.sun {
+            self.live(app)?;
+            let ed = editor
+                .as_deref_mut()
+                .ok_or_else(|| Error("missing project history".into()))?;
+            sun.apply(ed, redo)?;
+            self.sun_version += 1;
+        }
         if let Some(post) = &batch.post {
             self.live(app)?;
             let ed = editor

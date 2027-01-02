@@ -32,7 +32,7 @@ const fixture = `
   window.update({});
 `;
 
-async function mount(t) {
+async function mount(t, entry = fixture) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const verification = join(root, "../../../build/verification");
   await mkdir(verification, { recursive: true });
@@ -58,7 +58,7 @@ async function mount(t) {
     plugins: [{
       name: "sun-cascades",
       resolveId: id => id === input ? input : null,
-      load: id => id === input ? fixture : null,
+      load: id => id === input ? entry : null,
     }],
     build: {
       write: false, outDir: dir, cssCodeSplit: false,
@@ -73,9 +73,12 @@ async function mount(t) {
   });
   const page = context.pages()[0];
   page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.stack ?? error.message));
   await page.setContent('<div id="panel"></div>');
   await page.addStyleTag({ content: output.find(o => o.fileName.endsWith(".css")).source });
   await page.addScriptTag({ content: output.find(o => o.isEntry).code });
+  assert.deepEqual(errors, []);
   return page;
 }
 
@@ -205,4 +208,153 @@ test("SunCascadesSettings", async t => {
     ]);
     assert.deepEqual(await values(), ["4", "75", "0.4"]);
   });
+});
+
+// Real panel, store and both synchronous bridges. The only substitute is the
+// runtime input/output buffer and its in-memory Map command responses.
+const panelFixture = `
+  import React from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { RenderSettingsPanel } from "@/panels/RenderSettingsPanel";
+  import { useEditorStore } from "@/core/editorStore";
+  import { EditorEngineBridge } from "@/core/wasmBridge";
+  import { MapClient } from "@/core/mapClient";
+
+  const root = createRoot(document.getElementById("panel"));
+  const initial = useEditorStore.getState().snapshot;
+  const bridge = new EditorEngineBridge();
+  const writes = [];
+  const timers = new Map();
+  const interval = window.setInterval.bind(window), clear = window.clearInterval.bind(window);
+  let serial = 0;
+  window.setInterval = (fn, ms) => {
+    if (ms !== 500) return interval(fn, ms);
+    timers.set(--serial, fn);
+    return serial;
+  };
+  window.clearInterval = id => timers.delete(id) || clear(id);
+  let attached = false, input, output, fault, token = 1;
+  const sun = { value:{count:4,distance:160,overlap:0.2}, activeCount:null, writable:true };
+  const engine = {
+    projectId:"p", decoder:new TextDecoder(),
+    state: () => initial,
+    input(raw) { input = JSON.parse(raw); },
+    output() { return new TextEncoder().encode(JSON.stringify(output)); },
+    call(name) {
+      if (name !== "editor_map_command") throw Error(name);
+      if (fault) throw Error(fault);
+      if (!attached) throw Error("no Map session");
+      if (input.op === "status") {
+        output = {map:"main", revision:"1", play:false, sunCascades:{ ...sun, token:String(token) }};
+      } else if (input.op === "set_sun_cascades") {
+        if (input.token !== String(token)) throw Error("stale");
+        writes.push(input.value);
+        sun.value = input.value;
+        token++;
+        sun.activeCount = null;
+        output = {};
+      } else throw Error(input.op);
+    }
+  };
+  bridge.engine = engine;
+  bridge.client = { readOnly:false };
+  bridge.maps = new MapClient(engine, {entry_scene:"main",project_id:"p"}, m => { throw Error(m); });
+  window.refresh = (patch = {}) => flushSync(() => {
+    if ("attached" in patch) attached = patch.attached;
+    if ("readonly" in patch) bridge.client.readOnly = patch.readonly;
+    if (patch.reload) token++;
+    if (patch.value) sun.value = patch.value;
+    if ("writable" in patch) sun.writable = patch.writable;
+    useEditorStore.setState({bridge,ready:true,playStatus:patch.play ?? "editing",
+      activeTabId:patch.tab ?? "scene"});
+    useEditorStore.getState().syncFromBridge();
+  });
+  window.tick = (count, error) => flushSync(() => {
+    sun.activeCount = count;
+    fault = error;
+    for (const fn of Array.from(timers.values())) fn();
+  });
+  window.inspect = () => ({timers:timers.size, writes});
+  window.detachMap = () => { attached = false; };
+  window.externalEdit = () => { token++; sun.value = { ...sun.value, distance:122 }; };
+  window.closePanel = () => flushSync(() => root.unmount());
+  window.lateRescan = async () => {
+    window.fetch = async url => {
+      if (url.includes("document")) token++;
+      return Response.json({ protocol:2, project_id:"p", revision:"2" });
+    };
+    try { await bridge.rescanProject(); } catch (err) { return err.message; }
+  };
+  window.refresh();
+  flushSync(() => root.render(<RenderSettingsPanel embedded />));
+`;
+
+test("RenderSettingsPanel 通过现有地图桥接请求、实际级数和同步", async t => {
+  const page = await mount(t, panelFixture);
+  const count = page.getByRole("combobox", { name: "方向光阴影级数" });
+  const distance = page.getByRole("spinbutton", { name: "覆盖距离（米）" });
+  const status = page.locator('[aria-label="方向光级联阴影"] [role=status]');
+  const refresh = patch => page.evaluate(data => window.refresh(data), patch);
+  const inspect = () => page.evaluate(() => window.inspect());
+  assert.ok(await count.isDisabled());
+  assert.deepEqual(await inspect(), { timers: 0, writes: [] });
+  await refresh({attached:true});
+  assert.equal(await count.inputValue(), "4");
+  assert.equal((await inspect()).timers, 1);
+  // Animation tabs can still show the main World. Only the renderer knows
+  // whether this camera has actually submitted for the current request.
+  await refresh({tab:"animation"});
+  await page.evaluate(() => window.tick(2));
+  assert.match(await status.innerText(), /实际 2 级.*回退/);
+  await refresh({tab:"material"});
+  await page.evaluate(() => window.tick(null));
+  assert.match(await status.innerText(), /暂无/);
+  await refresh({});
+  await distance.fill("213.125");
+  for (const [n, text] of [[0,/无方向光阴影/], [1,/实际 1 级.*回退/],
+    [2,/实际 2 级.*回退/], [4,/实际 4 级$/], [null,/暂无/]]) {
+    await page.evaluate(value => window.tick(value), n);
+    assert.match(await status.innerText(), text);
+    assert.equal(await distance.inputValue(), "213.125");
+    assert.equal((await inspect()).timers, 1);
+  }
+  assert.deepEqual((await inspect()).writes, []);
+  await distance.press("Enter");
+  assert.deepEqual((await inspect()).writes, [{ count:4, distance:213.125, overlap:0.2 }]);
+  await distance.fill("777");
+  await refresh({reload:true});
+  assert.equal(await distance.inputValue(), "213.125");
+  await refresh({value:{count:2, distance:93, overlap:0.15},reload:true});
+  assert.equal(await count.inputValue(), "2");
+  assert.equal(await distance.inputValue(), "93");
+  await refresh({readonly:true});
+  assert.ok(await count.isDisabled());
+  await refresh({readonly:false, play:"playing"});
+  assert.ok(await count.isDisabled());
+  assert.equal((await inspect()).timers, 0);
+  await refresh({writable:false});
+  assert.ok(await count.isDisabled());
+  await refresh({writable:true});
+  await distance.fill("114");
+  await page.evaluate(() => window.externalEdit());
+  await distance.press("Enter");
+  assert.ok(await page.getByText("stale", { exact:true }).isVisible());
+  assert.equal((await inspect()).writes.length, 1);
+  await page.evaluate(() => window.tick(null));
+  assert.equal(await distance.inputValue(), "122");
+  assert.match(await page.evaluate(() => window.lateRescan()), /重新扫描/);
+  await refresh({});
+  await page.evaluate(() => window.tick(null, "地图读取失败（no Map session 响应损坏）"));
+  assert.ok(await page.getByText(/地图读取失败/).isVisible());
+  assert.equal((await inspect()).timers, 0);
+  await page.evaluate(() => window.tick(null));
+  await refresh({reload:true});
+  assert.equal((await inspect()).timers, 1);
+  await page.evaluate(() => { window.detachMap(); window.tick(null); });
+  assert.ok(await count.isDisabled());
+  assert.equal((await inspect()).timers, 0);
+  await refresh({attached:true});
+  await page.evaluate(() => window.closePanel());
+  assert.deepEqual(await inspect(), { timers:0, writes:[{ count:4, distance:213.125, overlap:0.2 }] });
 });

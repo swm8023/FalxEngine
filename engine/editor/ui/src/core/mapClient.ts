@@ -1,6 +1,6 @@
 import type { BootstrapResponse, RuntimeHandle } from "./projectStorage";
 import { WorldHierarchy, focusPose, type Page, type IndexRow, type LiveRow } from "./worldHierarchy.ts";
-import type { ComponentValue, MeshProjection, SceneEntity } from "./types";
+import type { ComponentValue, MeshProjection, SceneEntity, SunCascadeState, SunCascades } from "./types";
 
 type Vector = [number, number, number];
 export interface Selected {
@@ -14,7 +14,10 @@ export interface Selected {
 }
 interface RequestSpec { path: string; method: string; body?: unknown }
 interface Ticket extends RequestSpec { ticket: number }
-interface Status { dirty: boolean; undo: boolean; redo: boolean; map: string; revision: string; play: boolean; awaiting: number }
+interface Status {
+  dirty: boolean; undo: boolean; redo: boolean; map: string; revision: string; play: boolean; awaiting: number;
+  sunCascades?: SunCascadeState;
+}
 
 class HttpError extends Error {
   status = 0;
@@ -124,13 +127,48 @@ export class MapClient {
     this.info.revision = revision;
   }
 
-  private attachedSession() {
+  attachedSession() {
+    if (this.transport.signal.aborted) return undefined;
     try { return this.status(); }
     catch (error) {
       // A native host may have a live graphics surface but no mounted document.
-      if (String(error).includes("no Map session")) return undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === "no Map session" || (this.busy && message === "Map is not ready")) return undefined;
       throw error;
     }
+  }
+
+  setSunCascades(token: string, value: SunCascades) {
+    if (this.transport.signal.aborted || this.playing || this.info.read_only)
+      throw new Error("当前地图不可编辑级联阴影");
+    this.command("set_sun_cascades", { token, value });
+  }
+
+  // Watch only while the settings panel is mounted. A draw can finish
+  // without an editor mutation (first frame, shader reload, atlas fallback).
+  watchSunCascades(previous: SunCascadeState, sync: () => void, report: (message: string) => void) {
+    const { signal } = this.transport;
+    if (signal.aborted) return;
+    const stop = () => {
+      clearInterval(timer);
+      signal.removeEventListener("abort", stop);
+    };
+    const check = () => {
+      if (this.busy || this.playing || signal.aborted) return;
+      try {
+        const next = this.attachedSession()?.sunCascades;
+        if (!next) stop();
+        if (!next || next.token !== previous.token || next.activeCount !== previous.activeCount ||
+            next.writable !== previous.writable) sync();
+      } catch (error) {
+        stop();
+        report(error instanceof Error ? error.message : String(error));
+      }
+    };
+    const timer = setInterval(check, 500);
+    signal.addEventListener("abort", stop, { once: true });
+    check();
+    return stop;
   }
 
   async open(uid = this.map, initial = true, data = this.info) {
@@ -142,14 +180,14 @@ export class MapClient {
       this.playing = state.play;
     } else {
       const settingsChanged = data !== this.info;
-      this.info = data;
       const { files, registry, behavior_schemas } = data;
       this.engine.input(JSON.stringify({
-        project_id: this.info.project_id, revision: this.info.revision,
-        editor_startup_scene: uid, read_only: this.info.read_only,
+        project_id: data.project_id, revision: data.revision,
+        editor_startup_scene: uid, read_only: data.read_only,
         settings: initial || settingsChanged ? { files, registry, behavior_schemas } : undefined,
       }));
       this.engine.call("editor_map_open");
+      this.info = data;
       if (settingsChanged && !initial) {
         // A full project refresh retires resident Volume payloads. Drop
         // in-flight requests from the preceding revision before mounting.

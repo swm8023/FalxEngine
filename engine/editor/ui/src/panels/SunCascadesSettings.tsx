@@ -1,15 +1,11 @@
 import React, { useState } from "react";
 import { PropertyRow } from "@/components/properties/PropertySheet";
 import { Input } from "@/components/ui/Input";
+import type { SunCascadeCount, SunCascades } from "@/core/types";
 import "@/styles/renderSettings.css";
 
+export type { SunCascadeCount, SunCascades } from "@/core/types";
 const counts = [1, 2, 4] as const;
-export type SunCascadeCount = (typeof counts)[number];
-export interface SunCascades {
-  count: SunCascadeCount;
-  distance: number;
-  overlap: number;
-}
 export const DEFAULT_SUN_CASCADES: Readonly<SunCascades> = { count: 1, distance: 100, overlap: 0.1 };
 
 export interface SunCascadesSettingsProps {

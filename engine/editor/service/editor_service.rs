@@ -41,6 +41,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use streaming_commands::{EditStreaming, EvictUnused, MountEditWorld, StreamingEdit};
 
+pub(crate) const RENDER_SETTINGS_PATH: &str = "settings/render.toml";
+
 fn row_mut(scene: &mut SceneToml, id: u32) -> Result<&mut Record> {
     scene
         .entities
@@ -762,6 +764,11 @@ impl Editor {
         app.dispatch(EvictUnused)
     }
 
+    pub(crate) fn render_settings_dirty(&self) -> bool {
+        let path = RENDER_SETTINGS_PATH;
+        self.project.file_hash(path) != self.saved_hashes.get(path).map(String::as_str)
+    }
+
     pub fn acknowledge_save(&mut self) {
         if self.project.flush_scene().is_ok() {
             self.saved_hashes = self.project.authoring_hashes();
@@ -796,6 +803,14 @@ impl Editor {
         acknowledge_save: bool,
     ) -> Result<()> {
         let had_files = files.is_some();
+        if let Some(incoming) = &files
+            && self.render_settings_dirty()
+        {
+            ensure(
+                incoming.get(RENDER_SETTINGS_PATH) == self.project.files.get(RENDER_SETTINGS_PATH),
+                "渲染设置有未保存的修改，请先保存或撤销",
+            )?;
+        }
         // A complete response to a move/rescan may arrive after an edit.
         // Only acknowledge what the server returned, then replay local data.
         let pending = if had_files

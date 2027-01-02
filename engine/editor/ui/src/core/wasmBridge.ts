@@ -72,6 +72,7 @@ export class EditorEngineBridge implements EngineBridge {
   private engine: RuntimeHandle | null = null;
   private client: ProjectClient | null = null;
   maps?: MapClient;
+  private rescanRequest = 0;
   private volumePending: Promise<void> = Promise.resolve();
   private volumeChanged() {
     this.maps?.refresh();
@@ -369,10 +370,11 @@ export class EditorEngineBridge implements EngineBridge {
   getState(): EditorStateSnapshot {
     const engine = this.reqEngine();
     const state = engine.state() as unknown as EditorStateSnapshot;
-    if (this.maps) {
-      const tx = this.maps.status();
+    const tx = this.maps?.attachedSession();
+    if (this.maps && tx) {
       const entity = this.maps.selectedEntity;
       return { ...state, dirty: tx.dirty || state.dirty, undo: !tx.play && tx.undo, redo: !tx.play && tx.redo,
+        sunCascades: tx.sunCascades,
         activeScene: tx.map, scene: { uid:tx.map, name:state.assets.find(a => a.uid === tx.map)?.packagePath ?? tx.map, entities: entity ? [entity] : [] } };
     }
     return { ...state, lightingPath: state.lightingPath ?? "deferred" };
@@ -425,15 +427,23 @@ export class EditorEngineBridge implements EngineBridge {
 
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
-    if (this.maps) {
+    const maps = this.maps;
+    if (maps) {
+      const request = ++this.rescanRequest;
       await this.volumePending;
-      if (this.getState().dirty) throw new Error("存在本地修改，请先保存或撤销");
+      const before = this.getState();
+      if (before.dirty) throw new Error("存在本地修改，请先保存或撤销");
       const response = await fetch("/api/project/rescan", { method:"POST", cache:"no-store" });
       if (!response.ok) throw new Error(await response.text());
       const data = await fetchRootDocument(this.lifetime.signal);
-      if (data.project_id !== this.reqEngine().projectId) throw new Error("工程已切换，请重新连接");
-      if (this.getState().dirty) throw new Error("存在本地修改，请先保存或撤销");
-      await this.maps.open(this.maps.map, false, data);
+      if (maps !== this.maps || client !== this.client || data.project_id !== this.reqEngine().projectId)
+        throw new Error("工程已切换，请重新连接");
+      const current = this.getState();
+      if (request !== this.rescanRequest || current.sunCascades?.token !== before.sunCascades?.token)
+        throw new Error("地图或渲染设置已更新，请重新扫描");
+      if (current.dirty) throw new Error("存在本地修改，请先保存或撤销");
+      await maps.open(maps.map, false, data);
+      if (maps !== this.maps || client !== this.client) throw new Error("工程已切换，请重新连接");
       client.attachMap(data, false);
     } else throw new Error("地图会话尚未就绪");
     useStreamProgressStore.getState().setProgress(client.progress);

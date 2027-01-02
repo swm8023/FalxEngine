@@ -249,6 +249,19 @@ export const EMPTY_POST_PROCESS = {
 };
 export type PostProcessSettings = typeof EMPTY_POST_PROCESS;
 
+export type SunCascadeCount = 1 | 2 | 4;
+export interface SunCascades {
+  count: SunCascadeCount;
+  distance: number;
+  overlap: number;
+}
+export interface SunCascadeState {
+  value: SunCascades;
+  activeCount: 0 | SunCascadeCount | null;
+  writable: boolean;
+  token: string;
+}
+
 export type LightingPath =
   | "deferred"
   | "deferred_primary"
@@ -291,6 +304,7 @@ export interface EditorStateSnapshot {
   entryScene: string;
   editorStartupScene?: string;
   lightingPath: LightingPath;
+  sunCascades?: SunCascadeState;
   postProcess: PostProcessSettings;
   postProcessDefaults: PostProcessSettings;
   postProcessBypass: boolean;
