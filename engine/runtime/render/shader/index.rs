@@ -1998,6 +1998,206 @@ mod tests {
     }
 
     #[test]
+    fn cached_draw_extra_pass_tracks_in_place_edits() {
+        use crate::fileloader::material_v2::DepthCompareOp;
+
+        let mat = ResolvedMaterialV2::default_standard_lit();
+        let original = ExtraPassDesc {
+            name: "outline".into(),
+            role: "extra_outline".into(),
+            ..Default::default()
+        };
+        let mut lib = ShaderLibraryV2::default();
+        lib.shaders.push(ShaderEntry {
+            uid: mat.shader_uid,
+            extra_passes: vec![original.clone()],
+            variants: ["outline", "overlay"]
+                .map(|name| mk_variant(name, name, BTreeMap::new(), &[], Default::default()))
+                .into(),
+            ..Default::default()
+        });
+        let mut index = ShaderIndex::build(&lib);
+        let signature = index.signature();
+        let verify = |index: &mut ShaderIndex, pass: &ExtraPassDesc| {
+            assert_eq!(&index.shaders[0].extra_passes[0], pass);
+            let variants = index.material_variants(&mat);
+            let key = index
+                .resolve_material_pass(
+                    &variants,
+                    PassTag::ExtraPass(0),
+                    mat.render_state,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.variant_idx, u16::from(pass.name == "overlay"));
+            assert_eq!(key.cull, pass.render_state.cull.to_gfx_cull());
+            assert_eq!(key.blend, pass.render_state.blend.to_gfx_blend());
+            assert_eq!(key.depth_write, pass.render_state.depth_write);
+            assert_eq!(
+                key.depth_compare,
+                pass.render_state.depth_test.to_gfx_compare()
+            );
+        };
+        verify(&mut index, &original);
+        lib.shaders[0].category = Some("UI only".into());
+        assert!(!index.ensure_library(&lib));
+        let mut check = |edit: fn(&mut ExtraPassDesc)| {
+            edit(&mut lib.shaders[0].extra_passes[0]);
+            assert!(
+                index.ensure_library(&lib),
+                "{:?}",
+                lib.shaders[0].extra_passes[0]
+            );
+            verify(&mut index, &lib.shaders[0].extra_passes[0]);
+            assert!(!index.ensure_library(&lib));
+            lib.shaders[0].extra_passes[0] = original.clone();
+            assert!(index.ensure_library(&lib));
+            assert_eq!(index.signature(), signature);
+            verify(&mut index, &original);
+            assert!(!index.ensure_library(&lib));
+        };
+        check(|p| p.name = "overlay".into());
+        check(|p| p.role = "extra_overlay".into());
+        check(|p| p.render_state.cull = MaterialCullMode::Front);
+        check(|p| p.render_state.blend = MaterialBlendMode::Additive);
+        check(|p| p.render_state.depth_write = false);
+        check(|p| p.render_state.depth_test = DepthCompareOp::Equal);
+        check(|p| p.render_state.queue_offset = -7);
+    }
+
+    #[track_caller]
+    fn check_cached_capability_edit(
+        edit: fn(&mut ShaderCapabilities),
+    ) -> (ResolvedMaterialV2, Arc<MaterialVariants>) {
+        use crate::fileloader::material_v2::ParamValue;
+        use crate::fileloader::shader_v2::{OpticalFieldRef, TransmissionCaps};
+
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.params
+            .insert("lens".into(), ParamValue::Vec2([0.25, 0.75]));
+        let original = ShaderCapabilities {
+            active_params: vec![0, 1],
+            active_textures: vec![0],
+            transmission: TransmissionCaps {
+                enabled: true,
+                amount_param: Some("roughness".into()),
+                thickness_param: Some(OpticalFieldRef {
+                    param: "lens".into(),
+                    component: Some(0),
+                }),
+                lens_radius_param: Some(OpticalFieldRef {
+                    param: "roughness".into(),
+                    component: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut lib = ShaderLibraryV2::default();
+        lib.shaders.push(ShaderEntry {
+            uid: mat.shader_uid,
+            variants: vec![mk_variant(
+                "forward",
+                "forward_opaque",
+                BTreeMap::new(),
+                &[],
+                original.clone(),
+            )],
+            ..Default::default()
+        });
+        let mut index = ShaderIndex::build(&lib);
+        let signature = index.signature();
+        let first = index.material_variants(&mat);
+        assert!(mat.has_active_transmission(&first.capabilities));
+        assert_eq!(
+            mat.optical_lens(&first.capabilities).unwrap().thickness,
+            0.25
+        );
+        assert!(!index.ensure_library(&lib));
+
+        edit(&mut lib.shaders[0].variants[0].capabilities);
+        assert!(
+            index.ensure_library(&lib),
+            "cached stale shader capabilities"
+        );
+        let next = index.material_variants(&mat);
+        assert!(!Arc::ptr_eq(&first, &next));
+        let expected = &lib.shaders[0].variants[0].capabilities;
+        assert_eq!(&next.capabilities.transmission, &expected.transmission);
+        assert_eq!(next.capabilities.active_params, expected.active_params);
+        assert_eq!(next.capabilities.active_textures, expected.active_textures);
+        assert_eq!(next.capabilities.vertex_streams, expected.vertex_streams);
+        assert_eq!(
+            next.capabilities.needs_prev_frame,
+            expected.needs_prev_frame
+        );
+        assert_eq!(next.capabilities.is_transparent, expected.is_transparent);
+        assert!(!index.ensure_library(&lib));
+        assert!(Arc::ptr_eq(&next, &index.material_variants(&mat)));
+
+        lib.shaders[0].variants[0].capabilities = original;
+        assert!(index.ensure_library(&lib));
+        assert_eq!(index.signature(), signature);
+        assert_eq!(
+            index.material_variants(&mat).capabilities,
+            first.capabilities
+        );
+        assert!(!index.ensure_library(&lib));
+        (mat, next)
+    }
+
+    #[test]
+    fn cached_draw_transmission_tracks_in_place_edits() {
+        let (mat, edited) =
+            check_cached_capability_edit(|c| c.transmission.amount_param = Some("metallic".into()));
+        assert!(!mat.has_active_transmission(&edited.capabilities));
+        check_cached_capability_edit(|c| c.transmission.metallic_param = Some("metallic".into()));
+        check_cached_capability_edit(|c| {
+            c.transmission.metallic_texture = Some("metal_map".into())
+        });
+        check_cached_capability_edit(|c| c.transmission.ior_param = Some(String::new()));
+    }
+
+    #[test]
+    fn cached_draw_optical_fields_track_in_place_edits() {
+        let (mat, edited) = check_cached_capability_edit(|c| {
+            c.transmission.thickness_param.as_mut().unwrap().component = Some(1);
+        });
+        assert_eq!(
+            mat.optical_lens(&edited.capabilities).unwrap().thickness,
+            0.75
+        );
+        check_cached_capability_edit(|c| {
+            c.transmission.thickness_param.as_mut().unwrap().component = None;
+        });
+        check_cached_capability_edit(|c| {
+            c.transmission.lens_radius_param.as_mut().unwrap().param = "metallic".into();
+        });
+        check_cached_capability_edit(|c| {
+            c.transmission.attenuation_distance_param = c.transmission.thickness_param.clone();
+        });
+        check_cached_capability_edit(|c| {
+            c.transmission.dispersion_param = c.transmission.thickness_param.clone();
+        });
+    }
+
+    #[test]
+    fn cached_draw_streams_and_flags_track_in_place_edits() {
+        check_cached_capability_edit(|c| c.is_transparent = true);
+        check_cached_capability_edit(|c| c.needs_prev_frame = true);
+        check_cached_capability_edit(|c| {
+            c.vertex_streams.0 = crate::fileloader::shader_v2::VertexStreamMask::PREV_POSITION;
+        });
+        check_cached_capability_edit(|c| c.active_params[1] = 3);
+        check_cached_capability_edit(|c| c.active_textures[0] = 1);
+    }
+
+    #[test]
     fn reflection_signature_tracks_in_place_edits_and_stays_stable_on_hits() {
         use crate::fileloader::shader::{Binding, BindingKind, BufferField, EntryInput};
 

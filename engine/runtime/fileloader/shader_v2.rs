@@ -1022,6 +1022,62 @@ fn sign_keywords(h: &mut Blake3, keywords: &BTreeMap<String, VariantValue>) {
     }
 }
 
+// ShaderIndex caches these values for material routing and optical draws.
+// Destructure the reflected fields so adding a new slot requires signing it.
+fn sign_capabilities(h: &mut Blake3, caps: &ShaderCapabilities) {
+    let TransmissionCaps {
+        enabled,
+        amount_param,
+        metallic_param,
+        metallic_texture,
+        ior_param,
+        thickness_param,
+        attenuation_distance_param,
+        lens_radius_param,
+        dispersion_param,
+    } = &caps.transmission;
+    h.update(&[
+        caps.shading_model as u8,
+        u8::from(caps.supports_deferred),
+        u8::from(caps.has_wpo),
+        u8::from(caps.has_alpha_clip),
+        u8::from(caps.has_pdo),
+        u8::from(caps.needs_prev_frame),
+        u8::from(caps.is_transparent),
+        u8::from(caps.can_fallback_default_shadow_depth),
+        u8::from(caps.can_fallback_default_velocity),
+        u8::from(*enabled),
+    ]);
+    h.update(&caps.vertex_streams.0.to_le_bytes());
+    for indices in [&caps.active_params, &caps.active_textures] {
+        h.update(&(indices.len() as u32).to_le_bytes());
+        for index in indices {
+            h.update(&index.to_le_bytes());
+        }
+    }
+
+    // Preserve slot identity even for absent names and scalar vs. component 0.
+    let names = [amount_param, metallic_param, metallic_texture, ior_param];
+    let fields = [
+        thickness_param,
+        attenuation_distance_param,
+        lens_radius_param,
+        dispersion_param,
+    ];
+    h.update(&names.map(|name| u8::from(name.is_some())));
+    h.update(&fields.map(|field| u8::from(field.is_some())));
+    for name in names.into_iter().flatten() {
+        sign_str(h, name);
+    }
+    for field in fields.into_iter().flatten() {
+        sign_str(h, &field.param);
+        h.update(&[
+            u8::from(field.component.is_some()),
+            field.component.unwrap_or_default(),
+        ]);
+    }
+}
+
 // Reflected type strings are verbose and shared by many inputs and fields.
 // Use only exact matches from this shader in this call. Unseen types beyond
 // the fixed stack table are always hashed literally.
@@ -1217,6 +1273,18 @@ impl ShaderLibraryV2 {
             ]);
             h.update(&s.post_order.to_le_bytes());
             h.update(&(s.extra_passes.len() as u32).to_le_bytes());
+            for pass in &s.extra_passes {
+                sign_str(&mut h, &pass.name);
+                sign_str(&mut h, &pass.role);
+                let state = pass.render_state;
+                h.update(&[
+                    state.blend as u8,
+                    state.cull as u8,
+                    u8::from(state.depth_write),
+                    state.depth_test as u8,
+                ]);
+                h.update(&state.queue_offset.to_le_bytes());
+            }
             h.update(&(s.variants.len() as u32).to_le_bytes());
             let mut types = SignatureTypes::default();
             let mut previous: Option<&CompiledVariant> = None;
@@ -1225,16 +1293,7 @@ impl ShaderLibraryV2 {
                 sign_str(&mut h, &v.role);
                 h.update(&v.variant_key_hash.to_le_bytes());
                 sign_keywords(&mut h, &v.values);
-                h.update(&[
-                    v.capabilities.shading_model as u8,
-                    u8::from(v.capabilities.supports_deferred),
-                    u8::from(v.capabilities.has_wpo),
-                    u8::from(v.capabilities.has_alpha_clip),
-                    u8::from(v.capabilities.has_pdo),
-                    u8::from(v.capabilities.can_fallback_default_shadow_depth),
-                    u8::from(v.capabilities.can_fallback_default_velocity),
-                    u8::from(v.capabilities.transmission.enabled),
-                ]);
+                sign_capabilities(&mut h, &v.capabilities);
                 h.update(&(v.stages.len() as u32).to_le_bytes());
                 for (i, st) in v.stages.iter().enumerate() {
                     h.update(&[st.kind as u8]);
