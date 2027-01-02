@@ -62,34 +62,6 @@ pub fn synthesize_surface_passes(
         "    let world_pos = base_world;\n    let final_n = world_n;\n".to_owned()
     };
 
-    let prev_vertex_hook_call = if has_wpo {
-        format!(
-            "    var prev_vin = vin;\n\
-             prev_vin.time = user_globals.time.y;\n\
-             prev_vin.prev_time = user_globals.time.y;\n\
-             let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
-             let prev_world_pos = transform_prev_world_position(obj, position).xyz + prev_vout.world_offset;\n"
-        )
-    } else {
-        "    let prev_world_pos = transform_prev_world_position(obj, position).xyz;\n".to_owned()
-    };
-
-    let prev_skinned_vertex_hook_call = if has_wpo {
-        format!(
-            "    let prev_base_world = transform_prev_world_position(obj, prev_position).xyz;\n\
-             var prev_vin = vin;\n\
-             prev_vin.local_pos = prev_position;\n\
-             prev_vin.world_pos = prev_base_world;\n\
-             prev_vin.time = user_globals.time.y;\n\
-             prev_vin.prev_time = user_globals.time.y;\n\
-             let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
-             let prev_world_pos = prev_base_world + prev_vout.world_offset;\n"
-        )
-    } else {
-        "    let prev_world_pos = transform_prev_world_position(obj, prev_position).xyz;\n"
-            .to_owned()
-    };
-
     let cutout_discard = if has_alpha_clip {
         format!(
             "let alpha_val = {user_module_path}::eval_alpha_clip(fin, mat);\n\
@@ -394,7 +366,23 @@ fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: b
         });
 
         // 5. VELOCITY & SKINNED VELOCITY PASSES (curr + prev WPO/skinned motion vectors for TAA)
-        let build_velocity_wesl = |vs_entry: &str, extra_vs_input: &str, prev_hook: &str| {
+        let build_velocity_wesl = |vs_entry: &str, extra_vs_input: &str, prev_local: &str| {
+            // Both paths evaluate WPO at the previous base position. Only the
+            // source of the local position differs for a skinned mesh.
+            let prev_hook = if has_wpo {
+                format!(
+                    "    let prev_base_world = transform_prev_world_position(obj, {prev_local}).xyz;\n\
+                     var prev_vin = vin;\n\
+                     prev_vin.local_pos = {prev_local};\n\
+                     prev_vin.world_pos = prev_base_world;\n\
+                     prev_vin.time = user_globals.time.y;\n\
+                     prev_vin.prev_time = user_globals.time.y;\n\
+                     let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
+                     let prev_world_pos = prev_base_world + prev_vout.world_offset;\n"
+                )
+            } else {
+                format!("    let prev_world_pos = transform_prev_world_position(obj, {prev_local}).xyz;\n")
+            };
             format!(
                 r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_prev_world_position, transform_world_normal, transform_world_tangent, object_has_prev_transform}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
@@ -458,7 +446,7 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
 "#
             )
         };
-        let velocity_wesl = build_velocity_wesl("falx_velocity_vs", "", &prev_vertex_hook_call);
+        let velocity_wesl = build_velocity_wesl("falx_velocity_vs", "", "position");
         passes.push(SynthesizedPass {
             pass_name: "velocity".into(),
             role: "velocity_opaque".into(),
@@ -472,7 +460,7 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
         let velocity_skinned_wesl = build_velocity_wesl(
             "falx_velocity_skinned_vs",
             "\n    @location(8) prev_position: vec3<f32>,",
-            &prev_skinned_vertex_hook_call,
+            "prev_position",
         );
         passes.push(SynthesizedPass {
             pass_name: "velocity_skinned".into(),

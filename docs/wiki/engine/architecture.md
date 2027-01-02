@@ -304,6 +304,8 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 
 [TAA](../../../engine/assets/shaders/system/post_taa.wesl) 与[运动模糊](../../../engine/assets/shaders/system/post_motion_blur.wesl)共用已扣除投影抖动的运动向量。不透明和遮罩表面使用[共享速度通道](../../../engine/assets/shaders/system/velocity.wesl)或[材质生成的速度通道](../../../engine/tools/shader-build/synthesize.rs)。透明水膜、玻璃高光和扫过的灯光没有独立的运动向量。
 
+材质用 `eval_vertex` 改变顶点位置时，速度通道分别计算当前帧与上一帧位移。刚体复用顶点的局部坐标，蒙皮读取上一帧局部坐标。两条路径都用上一帧物体变换还原上一帧世界位置，再传入上一帧时间求位移。变换失效或上一帧位置在相机背后时不复用历史。[速度与透明边缘像素测试](../../../engine/tools/temporal-velocity.test.mjs)覆盖这些条件。
+
 [项目设置](../../../engine/runtime/render/post_process.rs)默认关闭 TAA 和 [SSR](reflection-probes.md#屏幕空间反射的边缘过渡)。启用任一项都会运行 [TemporalAA](../../../engine/runtime/render/features/post/effects.rs)，用同一张[历史纹理](../../../engine/runtime/render/features/post/setup.rs)保存颜色和深度。单开 SSR 时不抖动投影，也不混合历史颜色。开启 TAA 后，`history_weight` 控制全画面的历史权重，默认 0.9。调低它可加快响应，也可能让细线闪烁。设为 0 仍有投影抖动。
 
 高光消退后仍有拖影时，可在“抗锯齿 → 时域抗锯齿 · TAA”调高“高光拖影抑制”（`taa_reactivity`，0 到 1，默认 0）。着色器比较重投影前后四个 2×2 邻域的亮度变化，将消退区裁剪后的历史颜色向当前帧 3×3 邻域均值靠拢，保留原历史权重。只有四处共同变暗时才放宽峰值限制，放宽量取决于最小降幅，最多为一个邻域亮度标准差。沿单轴突变的细线、快速运动、高反差和深度不连续处会减弱或跳过修正。[扫光回放测试](../../../engine/tools/temporal-sweep.test.mjs)同时检查切镜、遮挡恢复、轮辐和玻璃边缘。

@@ -12,10 +12,14 @@ export async function loadWgslIncludes(...names) {
 
 export async function loadFlxShd02(filePath) {
   const buf = await readFile(filePath);
-  assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
+  assert.equal(buf.subarray(0, 8).toString("latin1"), "FLXSHD02", "expected FLXSHD02 binary shader library");
   let o = 8;
   const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 6, "expected FLXSHD02 version 6");
+  // Only extract stage blobs and the JSON shader table. These sections use
+  // the same framing in v6 and v7. Leave missing v7 capabilities absent in v6.
+  if (version !== 7 && version !== 6) {
+    throw new Error(`unsupported FLXSHD02 v${version} (expected v7 or v6)`);
+  }
   const blobCount = buf.readUInt32LE(o); o += 4;
   const blobs = [];
   for (let i = 0; i < blobCount; ++i) {
@@ -45,5 +49,5 @@ export async function loadFlxShd02(filePath) {
     assert.equal(blob?.kind, "wgsl", `expected WGSL blob for ${variant.role}/${kind}`);
     return blob.text;
   };
-  return { blobs, shaders, variants, wgslOf };
+  return { version, blobs, shaders, variants, wgslOf };
 }

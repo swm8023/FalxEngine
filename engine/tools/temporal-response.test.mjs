@@ -1,17 +1,18 @@
-// Run after building the Web editor. These tests use the actual generated WGSL.
+// node --test engine/tools/temporal-response.test.mjs
 import assert from "node:assert/strict";
 import test from "node:test";
 import { chromium } from "playwright";
-import { loadFlxShd02 } from "./shader-test-utils.mjs";
+import { loadTemporalShaders } from "./temporal-shader-fixture.mjs";
+
+// A cold build or a busy Cargo lock should not consume the browser timeout.
+const { variants, wgslOf } = await loadTemporalShaders();
 
 test("WebGPU TAA removes coherent bright history while preserving isolated highlights and depth", { timeout: 90000 }, async t => {
-  const { variants, wgslOf } = await loadFlxShd02("dist/editor/shaders.fshader");
   const passes = [false, true].map(enabled => {
-    const variant = variants.find(v => {
-      const value = v.values?.TAA_REACTIVE;
-      return v.role === "post_taa" && (value === enabled || value?.Bool === enabled);
-    });
-    assert.ok(variant, "missing TAA_REACTIVE=" + enabled);
+    const matches = variants.filter(v => v.shaderName === "PostTaa" && v.role === "post_taa"
+      && v.values.TAA_REACTIVE === enabled);
+    assert.equal(matches.length, 1, "expected one TAA_REACTIVE=" + enabled + " variant");
+    const [variant] = matches;
     return {
       vs: wgslOf(variant, "vertex"), fs: wgslOf(variant, "fragment"),
       stages: variant.stages, bindings: variant.bindings,
