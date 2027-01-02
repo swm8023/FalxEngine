@@ -33,6 +33,7 @@ use wesl::{
 };
 
 mod inputs;
+mod cluster;
 pub use inputs::{ShaderModules, ShaderInput};
 use inputs::TrackingResolver;
 
@@ -419,6 +420,7 @@ fn compile_non_surface_shader_v2(
                 };
                 let bindings =
                     merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
+                let pulling = cluster::emit(root, source_path, &pass.role, &bindings, &vs, target)?;
                 let vs_blob =
                     emit_stage_blob(root, source_path, &pass.role, &bindings, &vs, target)
                         .map_err(|e| ShaderCompileDiagnostic::new(source_path, 1, 1, e.to_string()))?;
@@ -431,6 +433,10 @@ fn compile_non_surface_shader_v2(
                     inputs: vs.inputs,
                     workgroup_size: vs.workgroup_size,
                 });
+                if let Some(blob) = pulling {
+                    compiled_stages.push(cluster::reference(intern_blob(blob)));
+                    raw_stage_count += 1;
+                }
                 if let Some(fs_stage) = fs {
                     let fs_blob = emit_stage_blob(
                         root,
@@ -740,6 +746,7 @@ pub fn compile_prepared_shader(
             };
 
             let mut stages = Vec::new();
+            let pulling = cluster::emit(root, &source_path, &resolved_role, &all_bindings, &vs, target)?;
             let vs_blob = emit_stage_blob(root, &source_path, &resolved_role, &all_bindings, &vs, target)
                 .map_err(|e| ShaderCompileDiagnostic::new(&source_path, 1, 1, e.to_string()).with_source_snippet(&wesl_text))?;
             raw_stage_count += 1;
@@ -752,6 +759,11 @@ pub fn compile_prepared_shader(
                 inputs: vs.inputs,
                 workgroup_size: [1, 1, 1],
             });
+
+            if let Some(blob) = pulling {
+                stages.push(cluster::reference(intern_blob(blob)));
+                raw_stage_count += 1;
+            }
 
             if let Some(f) = fs {
                 let fs_blob =

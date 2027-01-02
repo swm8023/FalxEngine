@@ -46,10 +46,14 @@ impl<'a> PbrShaders<'a> {
         variant: &'a CompiledVariant,
         kind: Stage,
     ) -> Result<StageProgram<'a>> {
+        self.stage_program(variant,kind,false)
+    }
+
+    pub(crate) fn stage_program(self,variant:&'a CompiledVariant,kind:Stage,pull:bool)->Result<StageProgram<'a>>{
         let stage = variant
             .stages
             .iter()
-            .find(|stage| stage.kind == kind)
+            .find(|stage| stage.kind == kind && (stage.entry==crate::fileloader::shader_v2::CLUSTER_ENTRY)==pull)
             .ok_or_else(|| {
                 Error(format!(
                     "shader pass '{}' (role '{}') has no {kind:?} stage",

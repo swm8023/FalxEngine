@@ -648,6 +648,7 @@ mod tests {
                     },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
+                        offsets:[0;2],
                         vertex_buffer: vb.clone(),
                         prev_vertex_buffer: None,
                         vertex_bytes: 128,
@@ -670,6 +671,7 @@ mod tests {
                     },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
+                        offsets:[0;2],
                         vertex_buffer: vb,
                         prev_vertex_buffer: None,
                         vertex_bytes: 128,
@@ -968,6 +970,7 @@ mod tests {
         let draw_instances = inst_buf.flush(&device).unwrap();
 
         let geom = DrawGeometry::IndexedMesh {
+                        offsets:[0;2],
             vertex_buffer: vb,
             prev_vertex_buffer: None,
             vertex_bytes: 128,

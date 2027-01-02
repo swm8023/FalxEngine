@@ -45,6 +45,7 @@ pub(crate) struct GpuMorphData {
 
 #[derive(Clone)]
 pub struct GpuMesh {
+    pub(crate) allocation:Option<Arc<crate::render::driven::arena::Slice>>,
     pub hybrid: Option<Arc<crate::fileloader::hybrid::HybridGeometry>>,
     pub(crate) weights: Option<(gfx::Buffer, usize, u64)>,
     pub(crate) morph: Option<GpuMorphData>,
@@ -133,6 +134,7 @@ pub struct FallbackGpuResources {
 /// next draw without dirtying any scene entity or `RenderProxy`.
 #[derive(Default)]
 pub struct GpuResourceCache {
+    geometry:crate::render::driven::arena::Arena,
     pub(crate) skinning: crate::render::skinning::SkinCache,
     device_id: Option<gfx::DeviceId>,
     meshes: HashMap<AssetUid, CachedMesh>,
@@ -152,6 +154,7 @@ impl GpuResourceCache {
     pub fn ensure_device(&mut self, device: &dyn gpu::Device) -> Result<()> {
         if self.device_id != Some(device.id()) {
             self.meshes.clear();
+            self.geometry=Default::default();
             self.skinning = Default::default();
             self.textures.clear();
             self.ibls.clear();
@@ -388,7 +391,7 @@ impl GpuResourceCache {
         let needs_upload = self.meshes.get(&uid).is_none_or(|m| m.gpu.version != ver);
         if needs_upload {
             let mesh = CachedMesh {
-                gpu: SharedGpuMesh::new(upload_mesh(device, ver, asset)?),
+                gpu: SharedGpuMesh::new(upload_mesh(device, ver, asset,&mut self.geometry)?),
                 shadow_blocks: ShadowBlocks::build(asset).map(Arc::new),
             };
             let vram_bytes = mesh.gpu.vram_bytes;
@@ -954,7 +957,7 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
     })
 }
 
-fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Result<GpuMesh> {
+fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset, arena:&mut crate::render::driven::arena::Arena) -> Result<GpuMesh> {
     let mut vbytes =
         Vec::with_capacity(asset.vertices.len() * crate::fileloader::cooked::MeshVertex::STRIDE);
     for v in &asset.vertices {
@@ -1024,6 +1027,12 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
             envelopes,
         });
     }
+    let allocation=if weights.is_none()&&morph.is_none()&&let Some(tree)=asset.hybrid.as_ref(){
+        arena.upload(device,&vbytes,&ibytes,tree)?
+    }else{None};
+    let (vertex_buffer,index_buffer)=if let Some(slice)=&allocation{
+        (slice.page.buffer.clone(),slice.page.buffer.clone())
+    }else{
     let vertex_buffer = device.buffer(vbytes.len() as u64, usage)?;
     device.upload_buffer(&vertex_buffer, 0, &vbytes)?;
     let index_buffer = device.buffer(
@@ -1031,9 +1040,11 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         gpu::BufferUsage::INDEX | gpu::BufferUsage::COPY_DST,
     )?;
     device.upload_buffer(&index_buffer, 0, &ibytes)?;
+
+        (vertex_buffer,index_buffer)
+    };
     let weight_bytes = weights.as_ref().map_or(0, |(_, _, b)| *b);
-    let vram_bytes = (vbytes.len() as u64)
-        .saturating_add(ibytes.len() as u64)
+    let vram_bytes = allocation.as_ref().map_or((vbytes.len()+ibytes.len()) as u64,|a|a.bytes())
         .saturating_add(weight_bytes)
         .saturating_add(morph_vram);
     let skin_bounds = SkinBounds::build(asset)
@@ -1046,6 +1057,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         })
         .map(Arc::new);
     Ok(GpuMesh {
+        allocation,
         hybrid: asset.hybrid.clone(),
         weights,
         morph,

@@ -98,6 +98,8 @@
 - [ ] **Step 2:** 接入同档遍历、计数、扫描、紧排、临时 IB 及顶点拉取。运行真实 `indirect_gpu`，检查读回图像、页内引用、访问与跳过量，覆盖 65,536 边界。 65,537 实例联合验证 CPU RendererList 空、GPU 有输出，先 Count/Scan 核定 IB 与顶点引用容量，后一段溢出时保留前段和 GPU 实际档。保持单批跨 Mesh 正例及纹理、灯图、StencilRef 反例。
 - [ ] **Step 3:** 验证通过后通过 git-workflow 单独 checkpoint，限定本单元文件并记录 cluster draws 结果。
 
+原生 Cluster 提交单元。运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene --test system_contracts --no-fail-fast -- --include-ignored`，双后端 2 项和反射契约 7 项均通过。Windows DX12/Vulkan，160×90，两份几何共用页，三个变换、两种材质参数，局部编号重叠。Forward、Deferred、Velocity 和 ShadowDepth 均见 0 个直接项、9 次节点访问、6 次叶子测试。容量充足时各 Pass 的单个非空命令为 `[108,1,0,0,0]`，另有两条零实例备用命令。限制索引或顶点引用数为 72 时，非空输出分别为 72 个索引和 36 个完整实例索引，仍共 36 个三角形。零容量、禁用细筛、直扫叶子和启用 BVH 对照主色通道误差 ≤ 1。仅验证固定样本，不推断帧时收益。绑定拆分和真实场景仍需另验。
+
 ### Task 7: 双阶段 Hi-Z 与历史
 
 **Files:**
@@ -113,11 +115,11 @@
 ### Task 8: 跨端回归、证据与文档
 
 **Files:**
-- Create: `docs/wiki/engine/gpu-driven-rendering.md`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`
-- Modify: `engine/runtime/profiler/collector.rs`、`engine/tools/shader-build/tests/city_gpu.rs`、`docs/wiki/engine/architecture.md`、`docs/wiki/engine/ecs.md`、`docs/wiki/engine/asset-loading.md`、`docs/wiki/engine/world-streaming-and-lifecycle.md`、`docs/wiki/engine/shader-and-material.md`、`docs/wiki/engine/profiler.md`
+- Create: `docs/wiki/engine/gpu-driven-rendering.md`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/common/driven.rs`
+- Modify: `engine/runtime/profiler/collector.rs`、`engine/tools/shader-build/tests/city_gpu.rs`、`docs/wiki/engine/architecture.md`、`docs/wiki/engine/ecs.md`、`docs/wiki/engine/asset-loading.md`、`docs/wiki/engine/world-streaming-and-lifecycle.md`、`docs/wiki/engine/shader-and-material.md`、`docs/wiki/engine/profiler.md`、`engine/runtime/rhi/wgpu/wgpu_device.rs`
 
 **Acceptance:** 逐条记录规格 12 项验收，硬件未验项目保留明确缺口。仅同步已验证事实。
 
-- [ ] **Step 1:** 在 Windows DX12/Vulkan、Android Vulkan、Web 对照 A/B/C，使用 College Office、After the Rain、多 Cell 植被和 world-streaming-demo 的隔离数据，记录几何负载、独立实例递增、图像和逐阶段开销。 执行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored --nocapture`，Windows 两后端均记录正常流水帧时，另用 `city_hlod_gpu` 和 `dual_state_lightmap` 对照。通过 `cargo build --release --locked -p falx-android --example driven_probe --target aarch64-linux-android` 和独立 adb shell 入口运行 Android Vulkan，核实真实剔除、跨 Mesh IB、间接参数、像素和适配器。不得覆盖原 APK 或以包校验代替真机。Web 核对兼容。
+- [ ] **Step 1:** 在 Windows DX12/Vulkan、Android Vulkan、Web 对照 A/B/C，使用 College Office、After the Rain、多 Cell 植被和 world-streaming-demo 的隔离数据，记录几何负载、独立实例递增、图像和逐阶段开销。 执行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored --nocapture`，Windows 两后端均记录正常流水帧时，另用 `city_hlod_gpu` 和 `dual_state_lightmap` 对照。通过 `cargo build --release --locked -p falx-android --example driven_probe --target aarch64-linux-android` 和独立 adb shell 入口运行 Android Vulkan，核实真实剔除、跨 Mesh IB、间接参数、像素和适配器。不得覆盖原 APK 或以包校验代替真机。Web 核对兼容。 验证用的内置着色器库由 Windows 测试输出到本工作树唯一验证目录，Android 和 Windows 共用离屏场景与断言，独立 ARM64 进程不依赖已安装应用。
 - [ ] **Step 2:** 运行 `cargo test --release --locked --workspace`、`cargo check --release --locked -p falx-web --target wasm32-unknown-unknown` 与 `cargo check --release --locked -p falx-android --target aarch64-linux-android`。复核各阶段计数、峰值显存、带宽和帧时分布后同步 wiki。
 - [ ] **Step 3:** 验证通过后通过 git-workflow 单独 checkpoint，限定本单元文件并记录 verification 结果。

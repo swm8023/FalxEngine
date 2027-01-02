@@ -201,6 +201,124 @@ fn run(target: ShaderTarget) {
             }
         }
     }
+    {
+        use falx_runtime::fileloader::{
+            hybrid::{ClusterNode, HybridGeometry},
+            material_v2::{ParamValue, ResolvedMaterialV2},
+        };
+        use falx_runtime::render::driven::clusters::ClusterOptions;
+        let mut frame = fixture();
+        let view = &mut frame.pbr_passes[0];
+        let mut mesh = fallback_cube_mesh();
+        mesh.hybrid = Some(Arc::new(HybridGeometry {
+            original: vec![],
+            nodes: vec![
+                ClusterNode {
+                    min: [-0.5; 3],
+                    max: [0.5; 3],
+                    section: 0,
+                    first_index: 0,
+                    index_count: 0,
+                    escape: 3,
+                },
+                ClusterNode {
+                    min: [-0.5; 3],
+                    max: [0.5; 3],
+                    section: 0,
+                    first_index: 0,
+                    index_count: 18,
+                    escape: 2,
+                },
+                ClusterNode {
+                    min: [-0.5; 3],
+                    max: [0.5; 3],
+                    section: 0,
+                    first_index: 18,
+                    index_count: 18,
+                    escape: 3,
+                },
+            ],
+        }));
+        let a = view.assets.upsert_mesh(
+            AssetUid::deterministic("cluster", "left"),
+            Arc::new(mesh.clone()),
+        );
+        for v in &mut mesh.vertices {
+            v.position[1] *= 0.5;
+        }
+        let b = view
+            .assets
+            .upsert_mesh(AssetUid::deterministic("cluster", "right"), Arc::new(mesh));
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.params
+            .insert("base_color".into(), ParamValue::Vec4([0.1, 0.8, 0.2, 1.]));
+        let green = view
+            .assets
+            .upsert_material(AssetUid::deterministic("cluster", "green"), Arc::new(mat));
+        for (i, o) in Arc::make_mut(&mut view.objects).iter_mut().enumerate() {
+            o.mesh = [a, b, a][i];
+            let x = [-1.1, 0., 1.1][i];
+            o.model = Mat4::from_translation(Vec3::X * x);
+            o.world_center = [x, 0., 0.];
+            o.source.cell = Some(i as u32);
+            if i == 1 {
+                o.materials[0] = Some(green);
+            }
+        }
+        for path in [LightingPath::Forward, LightingPath::Deferred] {
+            let mut reference = None;
+            for (enabled, bypass_bvh, index_limit, reference_limit) in [
+                (false, false, None, None),
+                (true, false, None, None),
+                (true, true, None, None),
+                (true, false, Some(72), None),
+                (true, false, None, Some(72)),
+                (true, false, Some(0), None),
+            ] {
+                let mut renderer = PbrRenderer::default();
+                renderer.set_lighting_path(path);
+                renderer.set_submission_mode(Gpu);
+                renderer.set_cluster_options(ClusterOptions {
+                    enabled,
+                    bypass_bvh,
+                    index_limit,
+                    reference_limit,
+                });
+                frame.number += 1;
+                assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+                let report = block_on(renderer.submission_report(&device)).unwrap();
+                let image =
+                    block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+                device.check().unwrap();
+                let counts = report.main_shading(1);
+                println!(
+                    "{target:?} {path:?} cluster={enabled} capacity={index_limit:?}/{reference_limit:?} report={report:?}"
+                );
+                assert_eq!(counts.triangles, 36);
+                let expected = reference.get_or_insert_with(|| image.clone());
+                assert!(
+                    image
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|(a, b)| a.abs_diff(*b) <= 1)
+                );
+                if enabled {
+                    let limit = index_limit.or(reference_limit).unwrap_or(108);
+                    assert!(
+                        report.passes.iter().any(|p| p.cluster_batches == 1
+                            && p.tested_leaves == 6
+                            && p.direct_items == 0
+                            && p.arguments[0][0] == limit),
+                        "{report:?}"
+                    );
+                    assert_eq!(report.capacity_fallbacks > 0, limit < 108);
+                    if limit == 108 {
+                        assert_eq!(counts.nonempty, 1);
+                    }
+                }
+            }
+        }
+    }
     // Static inputs must survive a full frame-slot rotation. The output
     // counters are reset from a retained template, including after culling.
     let mut renderer = PbrRenderer::default();

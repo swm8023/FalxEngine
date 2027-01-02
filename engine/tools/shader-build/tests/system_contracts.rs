@@ -137,8 +137,8 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     let contracts = builtin_system_shader_contracts();
     assert_eq!(
         contracts.len(),
-        15 + post::POST_CONTRACTS.len(),
-        "expected 15 core + geometry system contracts plus all modular post contracts"
+        16 + post::POST_CONTRACTS.len(),
+        "expected 16 core + geometry system contracts plus all modular post contracts"
     );
 
     let mut seen_roles = HashSet::new();
@@ -164,6 +164,7 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
         .expect("runtime ShaderIndex::validate_present_contracts must pass for compiled library");
 
     // Compute pipelines
+    index.compute_key("cluster_cull", &[]).expect("resolve cluster_cull compute_key");
     index.compute_key("select_lod", &[]).expect("resolve select_lod compute_key");
     index
         .compute_key("instance_cull", &[])

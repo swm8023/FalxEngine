@@ -1,0 +1,2 @@
+name = "ClusterCull"
+source = "cluster_cull.wesl"

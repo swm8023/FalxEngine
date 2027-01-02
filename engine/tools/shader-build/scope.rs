@@ -706,7 +706,7 @@ pub fn compile_specialized_stage(
     })
 }
 
-fn reflect_stage_bindings(
+pub(crate) fn reflect_stage_bindings(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
     stage: Stage,

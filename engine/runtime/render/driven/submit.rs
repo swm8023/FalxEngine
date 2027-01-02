@@ -31,6 +31,8 @@ pub(crate) const fn contract() -> SystemShaderContract {
 
 #[derive(Clone)]
 pub struct IndirectList {
+    pub draws: Vec<DrawItem>,
+    pub(crate) cluster: Option<super::clusters::Draw>,
     pub batches: std::ops::Range<usize>,
     pub visible: gfx::Buffer,
     pub commands: gfx::Buffer,
@@ -190,6 +192,8 @@ pub(crate) fn encode(
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));
     Ok(IndirectList {
+        draws: batches.to_vec(),
+        cluster: None,
         batches: start..start + batches.len(),
         visible,
         commands,

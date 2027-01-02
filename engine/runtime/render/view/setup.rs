@@ -12,7 +12,7 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{Result, ensure};
 use crate::render::draw_resources::DrawResources;
 use crate::render::driven::{
-    SubmissionMode,
+    SubmissionMode, clusters,
     diagnostics::{Capture, PassReport},
     submit,
 };
@@ -48,6 +48,7 @@ struct BatchSource {
 }
 
 struct ViewObjectRecord {
+    cluster_disabled: bool,
     selection: Option<(u32, u8)>,
     rigid_bounds: Option<([f32; 3], [f32; 3])>,
     mesh: SharedGpuMesh,
@@ -103,6 +104,7 @@ impl StorageInstance {
 }
 
 struct ResolvedDraw {
+    cluster: Option<clusters::Input>,
     batch: Option<BatchSource>,
     pkey: PipelineKey,
     group0_idx: u8,
@@ -115,6 +117,7 @@ struct ResolvedDraw {
 /// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
 #[derive(Default)]
 pub struct FrameRendererLists {
+    pub(crate) clusters: clusters::ClusterOptions,
     pub(crate) capture: Capture,
     pub(crate) selected: Option<gfx::Buffer>,
     pub system: RendererListSystem,
@@ -473,6 +476,7 @@ impl FrameRendererLists {
                 None
             };
             object_records[obj_idx] = Some(ViewObjectRecord {
+                cluster_disabled: obj.source.cluster_disabled,
                 selection: obj
                     .source
                     .selection
@@ -1069,7 +1073,26 @@ impl FrameRendererLists {
                         })
                 });
 
+                let cluster =
+                    if self.clusters.enabled && !rec.cluster_disabled && rec.rigid_bounds.is_some()
+                    {
+                        rec.mesh.allocation.as_ref().and_then(|slice| {
+                            let index = r.submesh_index as usize;
+                            if slice.sections.get(index)?.is_empty() {
+                                return None;
+                            }
+                            Some(clusters::Input {
+                                slice: slice.clone(),
+                                model: rec.model,
+                                section: index as u32,
+                                base: rec.mesh.submeshes[index].base_vertex,
+                            })
+                        })
+                    } else {
+                        None
+                    };
                 out_draws[ref_idx] = Some(ResolvedDraw {
+                    cluster,
                     batch: rec.rigid_bounds.map(|(center, extent)| BatchSource {
                         selection: rec.selection,
                         center,
@@ -1246,6 +1269,11 @@ impl FrameRendererLists {
                             binding_mode,
                             stencil_ref: rd.stencil_ref,
                             geometry: DrawGeometry::IndexedMesh {
+                                offsets: rec
+                                    .mesh
+                                    .allocation
+                                    .as_ref()
+                                    .map_or([0; 2], |a| [a.vertex as u64, a.index as u64]),
                                 vertex_buffer: rec.mesh.vertex_buffer.clone(),
                                 prev_vertex_buffer: pipe
                                     .uses_prev_vertex_slot2
@@ -1306,6 +1334,12 @@ impl FrameRendererLists {
                 direct: Default::default(),
                 indirect: Default::default(),
                 arguments: Vec::new(),
+                cluster_batches: 0,
+                node_visits: 0,
+                subtrees_rejected: 0,
+                skipped_nodes: 0,
+                tested_leaves: 0,
+                direct_items: 0,
             };
             let mode = self.capture.report.actual;
             let Some(compiled) = self.system.compiled_mut(list_id) else {
@@ -1343,6 +1377,7 @@ impl FrameRendererLists {
                 usize::MAX
             };
             let mut storage = false;
+            let mut ordered_index = 0usize;
             while !original.as_slice().is_empty() {
                 let eligible = |item: &DrawItem| {
                     let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
@@ -1367,7 +1402,6 @@ impl FrameRendererLists {
                     .count();
                 ensure(n > 0, "empty instance page")?;
                 let mut run: Vec<_> = original.by_ref().take(n).collect();
-                let start = items.len();
                 if ordered {
                     // Stable within each compatible group. The
                     // key is compared in full, independently of the packed sort hash.
@@ -1379,6 +1413,7 @@ impl FrameRendererLists {
                             .batch
                             .unwrap();
                         let DrawGeometry::IndexedMesh {
+                            offsets,
                             vertex_buffer,
                             vertex_bytes,
                             prev_vertex_buffer,
@@ -1398,6 +1433,7 @@ impl FrameRendererLists {
                             item.object_group_idx,
                             (
                                 vertex_buffer.resource_key(),
+                                *offsets,
                                 *vertex_bytes,
                                 prev_vertex_buffer.as_ref().map(|b| b.resource_key()),
                                 index_buffer.resource_key(),
@@ -1411,40 +1447,135 @@ impl FrameRendererLists {
                 }
 
                 if indirect {
-                    let mut candidates = Vec::with_capacity(run.len());
-                    for item in run.iter_mut() {
-                        let DrawBindingMode::Storage { first_instance, .. } =
-                            &mut item.binding_mode;
-                        let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
-                        let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref()
-                        else {
-                            unreachable!()
+                    // Sorted compatible spans are either wholly instance draws, or
+                    // one cluster command followed by mutually exclusive backups.
+                    let mut rest = run.into_iter();
+                    while !rest.as_slice().is_empty() {
+                        let find = |d: &DrawItem| {
+                            let DrawBindingMode::Storage { first_instance, .. } = d.binding_mode;
+                            resolved_draws[first_instance as usize].as_ref().unwrap()
                         };
-                        let batch = rd.batch.unwrap();
-                        *first_instance = candidates.len() as u32;
-                        candidates.push(submit::Candidate {
-                            ids: *ids,
-                            selection: batch.selection,
-                            center: batch.center,
-                            extent: batch.extent,
-                        });
+                        let key = |d: &DrawItem| {
+                            let rd = find(d);
+                            let b = rd.batch.unwrap();
+                            (
+                                b.alpha,
+                                b.priority,
+                                d.group0_idx,
+                                d.pipeline_idx,
+                                d.stencil_ref,
+                                d.material_group_idx,
+                                d.object_group_idx,
+                                rd.cluster
+                                    .as_ref()
+                                    .map(|g| g.slice.page.buffer.resource_key()),
+                            )
+                        };
+                        let first = &rest.as_slice()[0];
+                        let rule = key(first);
+                        let eligible = rule.7.is_some()
+                            && self.clusters.enabled
+                            && shader_index.compute_key("cluster_cull", &[]).is_ok();
+                        let pull = if eligible {
+                            pipeline_cache
+                                .cluster_pipeline(device, shaders, find(first).pkey, &empty_layout)?
+                                .map(|p| (p.raw.clone(), p.layouts[3].clone()))
+                        } else {
+                            None
+                        };
+                        let max = if pull.is_some() {
+                            let lim = device.indirect_limits().unwrap();
+                            (lim.workgroups_per_dimension as usize).min(
+                                lim.storage_binding_bytes
+                                    .min(device.capabilities().max_buffer_size)
+                                    .saturating_sub(96) as usize
+                                    / 144,
+                            )
+                        } else {
+                            usize::MAX
+                        };
+                        let n = rest
+                            .as_slice()
+                            .iter()
+                            .take(max)
+                            .take_while(|d| {
+                                if pull.is_some() {
+                                    key(d) == rule
+                                } else if !self.clusters.enabled {
+                                    true
+                                } else {
+                                    key(d).7 == rule.7
+                                }
+                            })
+                            .count();
+                        ensure(n > 0, "empty cluster candidate page")?;
+                        let mut run: Vec<_> = rest.by_ref().take(n).collect();
+                        let mut inputs = Vec::new();
+                        let mut candidates = Vec::with_capacity(run.len());
+                        for item in run.iter_mut() {
+                            let DrawBindingMode::Storage { first_instance, .. } =
+                                &mut item.binding_mode;
+                            let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
+                            let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref()
+                            else {
+                                unreachable!()
+                            };
+                            let batch = rd.batch.unwrap();
+                            if pull.is_some() {
+                                inputs.push(rd.cluster.clone().unwrap());
+                            }
+                            *first_instance = candidates.len() as u32;
+                            candidates.push(submit::Candidate {
+                                ids: *ids,
+                                selection: batch.selection,
+                                center: batch.center,
+                                extent: batch.extent,
+                            });
+                        }
+                        coalesce_consecutive_draws(&mut run);
+
+                        let start = ordered_index;
+                        ordered_index += run.len();
+                        if let Some(pulling) = pull {
+                            let key = shader_index.compute_key("cluster_cull", &[])?;
+                            let pipeline =
+                                pipeline_cache.get_or_build_compute(device, shaders, key)?;
+                            compiled.indirect.push(clusters::encode(
+                                device,
+                                visibility,
+                                resources,
+                                pipeline,
+                                pulling,
+                                &culled.frustum,
+                                &candidates,
+                                &inputs,
+                                &run,
+                                start,
+                                &mut self.capture,
+                                pass_index,
+                                self.selected.as_ref(),
+                                self.clusters,
+                            )?);
+                        } else {
+                            let key = shader_index.compute_key("instance_cull", &[])?;
+                            let pipeline =
+                                pipeline_cache.get_or_build_compute(device, shaders, key)?;
+                            compiled.indirect.push(submit::encode(
+                                device,
+                                visibility,
+                                pipeline,
+                                &culled.frustum,
+                                &candidates,
+                                &run,
+                                start,
+                                &mut self.capture,
+                                pass_index,
+                                self.selected.as_ref(),
+                                &mut resources.cull_pages,
+                            )?);
+                        }
                     }
-                    coalesce_consecutive_draws(&mut run);
-                    let key = shader_index.compute_key("instance_cull", &[])?;
-                    let pipeline = pipeline_cache.get_or_build_compute(device, shaders, key)?;
-                    compiled.indirect.push(submit::encode(
-                        device,
-                        visibility,
-                        pipeline,
-                        &culled.frustum,
-                        &candidates,
-                        &run,
-                        start,
-                        &mut self.capture,
-                        pass_index,
-                        self.selected.as_ref(),
-                        &mut resources.cull_pages,
-                    )?);
+                    continue;
                 } else {
                     let mut list_has_storage = false;
                     for item in run.iter_mut() {
@@ -1473,8 +1604,10 @@ impl FrameRendererLists {
                         report.direct.record(index_count, instance_count);
                     }
                 }
+                ordered_index += run.len();
                 items.extend(run);
             }
+            report.direct_items = items.len();
             if storage {
                 storage_lists.push(list_id);
             }
@@ -1517,6 +1650,7 @@ fn can_coalesce_draws(a: &DrawItem, b: &DrawItem) -> bool {
     match (&a.geometry, &b.geometry) {
         (
             DrawGeometry::IndexedMesh {
+                offsets: ao,
                 vertex_buffer: avb,
                 vertex_bytes: avlen,
                 prev_vertex_buffer: apvb,
@@ -1527,6 +1661,7 @@ fn can_coalesce_draws(a: &DrawItem, b: &DrawItem) -> bool {
                 base_vertex: abv,
             },
             DrawGeometry::IndexedMesh {
+                offsets: bo,
                 vertex_buffer: bvb,
                 vertex_bytes: bvlen,
                 prev_vertex_buffer: bpvb,
@@ -1537,7 +1672,8 @@ fn can_coalesce_draws(a: &DrawItem, b: &DrawItem) -> bool {
                 base_vertex: bbv,
             },
         ) => {
-            avb.same_resource(bvb)
+            ao == bo
+                && avb.same_resource(bvb)
                 && avlen == bvlen
                 && match (apvb, bpvb) {
                     (None, None) => true,

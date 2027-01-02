@@ -1,4 +1,6 @@
 //! Mesh submission shared by the CPU and native GPU paths.
+pub(crate) mod arena;
+pub mod clusters;
 pub mod diagnostics;
 pub mod lod;
 pub mod ranges;

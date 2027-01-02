@@ -29,6 +29,12 @@ pub struct PassReport {
     pub direct: DrawCounts,
     pub indirect: DrawCounts,
     pub arguments: Vec<[u32; 5]>,
+    pub cluster_batches: u32,
+    pub node_visits: u64,
+    pub subtrees_rejected: u64,
+    pub skipped_nodes: u64,
+    pub tested_leaves: u64,
+    pub direct_items: usize,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -65,6 +71,7 @@ impl FrameReport {
 #[derive(Default)]
 pub(crate) struct Capture {
     pub report: FrameReport,
+    pub clusters: Vec<(usize, gfx::Buffer, u64)>,
     pub buffers: Vec<(usize, gfx::Buffer, u64)>,
 }
 
@@ -84,7 +91,31 @@ impl Capture {
             encoder.copy_buffer(source, 0, &buffer, 0, *bytes);
             staging.push((*pass, buffer, *bytes));
         }
+        let mut counters = Vec::new();
+        for (pass, src, n) in &self.clusters {
+            let dst = device.buffer(*n, gpu::BufferUsage::COPY_DST | gpu::BufferUsage::MAP_READ)?;
+            encoder.copy_buffer(src, 0, &dst, 0, *n);
+            counters.push((*pass, dst, *n));
+        }
         let ticket = device.queue().submit(vec![encoder.finish()])?;
+        for (i, b, n) in counters {
+            let raw = device.read_buffer(&b, 0..n, ticket).await?;
+            ensure(raw.len() as u64 == n, "truncated cluster counters")?;
+            let pass = &mut report.passes[i];
+            pass.cluster_batches += 1;
+            for row in raw.chunks_exact(32) {
+                let get = |i: usize| {
+                    u64::from(u32::from_le_bytes(
+                        row[4 * i..4 * i + 4].try_into().unwrap(),
+                    ))
+                };
+                pass.node_visits += get(2);
+                pass.subtrees_rejected += get(3);
+                pass.skipped_nodes += get(4);
+                pass.tested_leaves += get(5);
+                report.capacity_fallbacks += get(6);
+            }
+        }
         for (i, buffer, bytes) in staging {
             let raw = device.read_buffer(&buffer, 0..bytes, ticket).await?;
             ensure(

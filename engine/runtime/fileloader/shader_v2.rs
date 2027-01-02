@@ -1661,6 +1661,17 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
     groups
 }
 
+/// Additional native-only vertex program for the same material variant.
+/// Group 3 is appended, leaving the canonical layout of groups 0..2 intact.
+pub const CLUSTER_ENTRY:&str="falx_cluster_main";
+
+pub fn cluster_bindings()->[Binding;2]{
+    std::array::from_fn(|i|Binding{
+        group:3,binding:i as u32,name:["falx_cluster_vertices","falx_cluster_refs"][i].into(),
+        kind:BindingKind::Storage{read_only:true},stages:vec![Stage::Vertex],minimum_size:None,fields:Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

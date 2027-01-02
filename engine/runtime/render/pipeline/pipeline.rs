@@ -52,6 +52,7 @@ struct FrameSlot {
 #[derive(Default)]
 pub struct PbrRenderer {
     submission_mode: SubmissionMode,
+    clusters:crate::render::driven::clusters::ClusterOptions,
     selection: crate::render::driven::selection::Selection,
     capture: Capture,
     device: Option<gfx::DeviceId>,
@@ -85,6 +86,7 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
+    pub fn set_cluster_options(&mut self,options:crate::render::driven::clusters::ClusterOptions){self.clusters=options;for atlas in self.atlases.values_mut(){atlas.needs_redraw=true;}}
     /// Returns false while a GPU-owned history needs an asynchronous handoff.
     pub fn set_submission_mode(&mut self, mode: SubmissionMode) -> bool {
         if mode == SubmissionMode::Cpu && self.selection.gpu.is_some() {
@@ -628,6 +630,7 @@ impl PbrRenderer {
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
         let mut frame_lists = FrameRendererLists::new();
+        frame_lists.clusters=self.clusters;
         frame_lists.selected = selection.gpu.clone();
         frame_lists.capture.report.uploaded_bytes = selection.uploaded;
         frame_lists.capture.report.requested = self.submission_mode;

@@ -11,6 +11,7 @@ use crate::rhi::{gfx, gpu};
 #[derive(Clone)]
 pub enum DrawGeometry {
     IndexedMesh {
+        offsets: [u64; 2],
         vertex_buffer: gfx::Buffer,
         vertex_bytes: u64,
         /// Optional Vertex Buffer Slot 2 bound for dual-buffer skinned `velocity_skinned_opaque`.
@@ -91,10 +92,15 @@ pub struct CompiledRendererList {
 impl CompiledRendererList {
     pub fn draw_count(&self) -> usize {
         self.payload.len()
+            + self
+                .indirect
+                .iter()
+                .map(|p| p.draws.len() + usize::from(p.cluster.is_some()))
+                .sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.payload.is_empty()
+        self.payload.is_empty() && self.indirect.is_empty()
     }
 }
 
@@ -142,7 +148,7 @@ impl IndexedDrawSubmitter {
         pass_groups: &[gfx::Bindings],
     ) -> Result<usize> {
         let DrawPayload::Indexed(items) = &list.payload;
-        if items.is_empty() {
+        if list.is_empty() {
             return Ok(0);
         }
         if pass_groups.len() == 1 {
@@ -150,7 +156,19 @@ impl IndexedDrawSubmitter {
         }
         let mut pages = list.indirect.iter().peekable();
         let mut submitted = 0usize;
-        for (batch, item) in items.iter().enumerate() {
+        let mut direct = items.iter();
+        let ordered_count =
+            items.len() + list.indirect.iter().map(|p| p.draws.len()).sum::<usize>();
+        for batch in 0..ordered_count {
+            while pages.next_if(|page| page.batches.end <= batch).is_some() {}
+            let page = pages.peek().copied().filter(|p| p.batches.contains(&batch));
+            let item = if let Some(p) = page {
+                &p.draws[batch - p.batches.start]
+            } else {
+                direct
+                    .next()
+                    .ok_or_else(|| crate::foundation::Error("missing direct draw".into()))?
+            };
             if pass_groups.len() > 1 {
                 let g0 = pass_groups
                     .get(item.group0_idx as usize)
@@ -201,8 +219,19 @@ impl IndexedDrawSubmitter {
                 }
             };
 
+            if let Some(p) = page.filter(|p| p.batches.start == batch)
+                && let Some(draw) = &p.cluster
+            {
+                pass.set_pipeline(&draw.pipeline);
+                pass.set_bind_group(3, &draw.bindings);
+                pass.set_index_buffer(&draw.indices, 0..draw.bytes, gpu::IndexFormat::U32);
+                pass.draw_indexed_indirect(&p.commands, 0)?;
+                submitted += 1;
+                pass.set_pipeline(pipeline);
+            }
             match &item.geometry {
                 DrawGeometry::IndexedMesh {
+                    offsets,
                     vertex_buffer,
                     vertex_bytes,
                     prev_vertex_buffer,
@@ -213,21 +242,29 @@ impl IndexedDrawSubmitter {
                     base_vertex,
                 } => {
                     ensure(*index_count > 0, "DrawItem index_count must be positive")?;
-                    pass.set_vertex_buffer(0, vertex_buffer, 0..*vertex_bytes);
+                    pass.set_vertex_buffer(
+                        0,
+                        vertex_buffer,
+                        offsets[0]..offsets[0] + *vertex_bytes,
+                    );
                     if let Some(prev_vb) = prev_vertex_buffer {
                         pass.set_vertex_buffer(2, prev_vb, 0..*vertex_bytes);
                     }
-                    pass.set_index_buffer(index_buffer, 0..*index_bytes, gpu::IndexFormat::U32);
-                    while pages.next_if(|page| page.batches.end <= batch).is_some() {}
-                    if let Some(indirect) =
-                        pages.peek().filter(|page| page.batches.contains(&batch))
-                    {
+                    pass.set_index_buffer(
+                        index_buffer,
+                        offsets[1]..offsets[1] + *index_bytes,
+                        gpu::IndexFormat::U32,
+                    );
+                    if let Some(indirect) = page {
                         // Shift slot 1, never firstInstance, for portable native indirect draws.
                         let bytes = u64::from(instances.start) * 8..u64::from(instances.end) * 8;
                         pass.set_vertex_buffer(1, &indirect.visible, bytes);
                         pass.draw_indexed_indirect(
                             &indirect.commands,
-                            (batch - indirect.batches.start) as u64 * gpu::INDEXED_ARGS_BYTES,
+                            (batch - indirect.batches.start
+                                + usize::from(indirect.cluster.is_some()))
+                                as u64
+                                * gpu::INDEXED_ARGS_BYTES,
                         )?;
                     } else {
                         if let Some((buffer, size)) = &list.draw_instances {

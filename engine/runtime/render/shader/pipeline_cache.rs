@@ -194,6 +194,7 @@ type RasterKey = (
 pub struct PipelineCache {
     shader_modules: HashMap<([u8; 32], String, [u32; 3]), gpu::ShaderModule>,
     pipelines: HashMap<PipelineKey, Pipeline>,
+    pulling: HashMap<PipelineKey, Pipeline>,
     compute_pipelines: HashMap<ComputePipelineKey, ComputePipelineEntry>,
     pending_draws: HashSet<PipelineKey>,
     background: bool,
@@ -213,6 +214,7 @@ impl PipelineCache {
     pub fn clear(&mut self) {
         self.shader_modules.clear();
         self.pipelines.clear();
+        self.pulling.clear();
         self.compute_pipelines.clear();
         self.pending_draws.clear();
         self.background = false;
@@ -442,7 +444,7 @@ impl PipelineCache {
         let mut ready = true;
         for key in missing {
             if let Some(built) =
-                self.build_pipeline(device, shaders, key, empty_layout, background)?
+                self.build_pipeline(device, shaders, key, empty_layout, background,false)?
             {
                 self.pipelines.insert(key, built);
             } else {
@@ -470,7 +472,7 @@ impl PipelineCache {
                 return Ok(None);
             }
             let Some(pipe) =
-                self.build_pipeline(device, shaders, key, empty_layout, self.background)?
+                self.build_pipeline(device, shaders, key, empty_layout, self.background,false)?
             else {
                 self.pending_draws.insert(key);
                 return Ok(None);
@@ -489,11 +491,23 @@ impl PipelineCache {
     ) -> Result<&Pipeline> {
         if !self.pipelines.contains_key(&key) {
             let built = self
-                .build_pipeline(device, shaders, key, empty_layout, false)?
+                .build_pipeline(device, shaders, key, empty_layout, false,false)?
                 .ok_or_else(|| Error("synchronous graphics pipeline was not created".into()))?;
             self.pipelines.insert(key, built);
         }
         Ok(&self.pipelines[&key])
+    }
+
+    pub(crate) fn cluster_pipeline(&mut self,device:&dyn gpu::Device,shaders:PbrShaders<'_>,key:PipelineKey,empty:&gpu::BindGroupLayout)->Result<Option<&Pipeline>>{
+        if !self.pulling.contains_key(&key){
+            let (_,variant)=Self::variant_of(shaders,key)?;
+            if !variant.stages.iter().any(|s|s.kind==Stage::Vertex&&s.entry==crate::fileloader::shader_v2::CLUSTER_ENTRY){
+                return Ok(None)
+            }
+            let Some(pipe)=self.build_pipeline(device,shaders,key,empty,self.background,true)? else{return Ok(None)};
+            self.pulling.insert(key,pipe);
+        }
+        Ok(self.pulling.get(&key))
     }
 
     fn build_pipeline(
@@ -503,13 +517,16 @@ impl PipelineCache {
         key: PipelineKey,
         empty_layout: &gpu::BindGroupLayout,
         background: bool,
+        pull:bool,
     ) -> Result<Option<Pipeline>> {
         let (shader, variant) = Self::variant_of(shaders, key)?;
         let is_geometry = is_geometry_role(&variant.role)
             || variant.bindings.iter().any(|b| b.group == 2);
         validate_geometry_binding_groups_v2(shader, variant, is_geometry)?;
 
-        let mut eff_groups = effective_layout_groups_v2(&variant.role, &variant.bindings);
+        let mut bindings=variant.bindings.clone();
+        if pull{bindings.extend(crate::fileloader::shader_v2::cluster_bindings());}
+        let mut eff_groups = effective_layout_groups_v2(&variant.role, &bindings);
         if eff_groups.is_empty() {
             eff_groups.push(Vec::new());
         }
@@ -549,7 +566,7 @@ impl PipelineCache {
             "velocity_skinned_opaque" | "velocity_skinned_mask"
         ) || vs_inputs.iter().any(|i| i.location == 8);
 
-        let vertex = shaders.stage(variant, Stage::Vertex)?;
+        let vertex = shaders.stage_program(variant, Stage::Vertex,pull)?;
         let vertex_module =
             self.get_or_create_shader_module(device, &variant.pass, &vertex, [0; 3])?;
         let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
@@ -561,7 +578,7 @@ impl PipelineCache {
             None
         };
 
-        let vb_layout = if is_geometry {
+        let vb_layout = if pull{Vec::new()}else if is_geometry {
             geometry_vertex_buffer_layouts(
                 &variant.role,
                 vs_inputs,
