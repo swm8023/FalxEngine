@@ -188,6 +188,8 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 ## RenderGraph v2、RendererList 场景调度与 RHI
 
+原生刚性绘制还可走[GPU 驱动提交](gpu-driven-rendering.md)。准备阶段在阴影前选定整模档，按各个视锥分别生成可见数据与间接参数。RenderGraph 中即使直接绘制列表为空，含间接命令、补深度或清除的工作仍需执行。保留原有相邻合并路径作为对照。
+
 渲染模块位于 `engine/runtime/render/`，采用严格单向分层 `rhi` ← `render/{graph,shader,material,resource,scene_draw}` ← `render/view` ← `render/features` ← `render/pipeline`（`engine/runtime/fileloader/` 保持纯粹的离线格式解码与流式加载边界，不混入 GPU 运行时对象）：
 
 - **`render/shader/`**（[shader.rs](../../../engine/runtime/render/shader/shader.rs) · [index.rs](../../../engine/runtime/render/shader/index.rs) · [pipeline_cache.rs](../../../engine/runtime/render/shader/pipeline_cache.rs)）：封装运行时 `PbrShaders` / `StageProgram`、O(1) `ShaderIndex` 变体路由（含非 Surface 严格查表 `fullscreen_key` / `system_key` / `compute_key` 与加载期双向契约校验 `validate_present_contracts`）和严格 Default 几何 Pass 回退门控，以及基于一等 `gpu::ShaderModule`（按 32 字节 Blake3 摘要 O(1) 缓存）同时托管图形与计算管线（`ComputePipelineKey`）的统一 `PipelineCache`。

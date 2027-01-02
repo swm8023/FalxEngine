@@ -227,6 +227,8 @@ Mask 表面按原始 Alpha 执行裁剪。保留下来的非透射像素在[前�
 
 ## 从材质到绘制管线
 
+在[GPU 驱动路径](gpu-driven-rendering.md)中，兼容批次核对编译变体、完整管线、`StencilRef`、各组实际绑定及几何页。可索引材质参数允许按实例变化，更换材质纹理、采样器或灯图页仍会拆批。适用的原生程序另有[顶点拉取入口](../../../engine/tools/shader-build/v2/cluster.rs)，通过 Group 3 找回源顶点和实例引用。无法安全拉取的范围保留完整实例或原有绘制。
+
 | 时机 | 工作和缓存范围 |
 | --- | --- |
 | 加载或替换 Shader 库 | [ShaderIndex](../../../engine/runtime/render/shader/index.rs) 建立程序索引和独立的表面能力索引。优先读取 GBuffer 反射，缺少对应记录时读取普通 Forward 反射。替换库后重建索引并清理旧的管线缓存。 |

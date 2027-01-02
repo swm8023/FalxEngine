@@ -58,6 +58,8 @@ flowchart LR
 
 ## 埋点、协议与 GPU 时间戳
 
+核对[GPU 驱动提交](gpu-driven-rendering.md)时先看 `gpu_covered_passes` 与 `gpu_total_passes`。剔除、计数、扫描和紧排各占用查询，覆盖不足时不能据此报告整帧 GPU 耗时。`PbrRenderer::submission_report` 用于提交后核对选档、已编码与非空命令及容量回退。把诊断读回放到帧时采样区间之外，主视图单次着色按 `main_shading(view_key)` 计。
+
 ### 内置模块与可扩展埋点
 
 `engine/runtime/profiler/` 内置三个模块（`MODULE_CPU = 0`、`MODULE_GPU = 1`、`MODULE_RENDERING = 2`），同时支持通过 `register_module`、`register_counter_track`、`register_marker_track`、`register_gpu_queue` 与 `profile_thread!`（`set_current_thread_name`）动态注册自定义模块、轨道、Scope、Counter 与 Marker，通用轨道按事件类型自动呈现。

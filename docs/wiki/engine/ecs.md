@@ -187,6 +187,8 @@ Application                           整个应用
 
 ## 5. 从组件变化到画面
 
+普通 `MeshRenderer` 和运行时 [InstancedMeshRenderer](../../../engine/runtime/scene/instanced.rs) 共用渲染同步。批量接口的 `add` 返回带代际的子实体，`set_transforms`、`set_visible` 和 `remove` 核对所有者。各实例可独立移动、显隐和切档。静态分段复用流送 Cell 的成员关系，移动对象绕过静态 Cell 筛选。详见[从模型到视图](gpu-driven-rendering.md#从模型到视图)。
+
 ### 两组增量各装什么
 
 `SceneDelta` 是发给渲染端的一次更新。可以把它理解为两张变更清单。第一帧或 `needs_full_sync` 为真时带 `reset`，渲染端先清空旧记录。后续由 [extract_world_delta](../../../engine/runtime/render/sync.rs#L94) 收集相对于上次提取的变化。

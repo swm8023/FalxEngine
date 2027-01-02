@@ -77,6 +77,8 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 ### 源资产与磁盘懒 Cook 缓存
 
+模型预览和平台 Cook 在解码导入选项后的几何上共用 [Hybrid 派生缓存](../../../engine/tools/resource-build/hybrid_cache.rs)。缓存位于工程的 `.falx/cache/geometry/`，按源几何、布局内容和派生版本复用，缺失或损坏由工具侧补建。逻辑 Mesh 的“支持 Cluster 渲染”默认打开，重导保留设置。关闭后其他引用相同几何的模型仍可使用缓存。详见[几何与提交路径](gpu-driven-rendering.md)。
+
 工程目录下的资产分为两类：
 
 - **原生文本资产**（`.scene.toml`、`.ui.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.animgraph.json`、`.ikrig.json`、`.retarget.json`）：文件内直接嵌入 `uid` 或结构化定义，不生成 `.meta`。Web 编辑器在引导期即可直接解析并在内存中使用。

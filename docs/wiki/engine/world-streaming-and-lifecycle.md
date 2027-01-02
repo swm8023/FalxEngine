@@ -79,6 +79,8 @@
 
 ## 从模型定义到当前档位
 
+使用[驱动路径](gpu-driven-rendering.md)时要区分驻留需求和绘制选择。[段需求](../../../engine/runtime/scene/streaming/lod_cut/ranges.rs)合并来源中心范围，主相机也参与计算可能使用的档。`MeshBinding::committed_level()` 记录 CPU 已交接的档号，不能从共享几何或材质依赖倒推。对带距离候选的实例，实际绘制档需按视图读取 `FrameReport::selections`。HLOD 代理和子项仍由 CPU 成组互斥交接。
+
 [逻辑模型源文件](../../../engine/tools/resource-build/mesh_source.rs)位于 `assets/meshes/<uid>.mesh.toml`。模型包含包围盒、稳定材质槽、各档几何 UID、每档按绘制顺序排列的槽名、逐档例外和默认 LOD 规则。场景的 `falx.mesh_renderer.mesh` 指向该模型。实例用 `material_overrides` 指定跨档覆盖或某一档的覆盖。
 
 每个模型的 `[lod]` 是默认规则的来源。单档模型可以用空阈值。单档模型没有距离上限且不参与 HLOD 时直接绑定第 0 档，即便源文件写了一个阈值也跳过选档。多档模型在 [World 规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)共享编译后的数值边界。默认值修改只传播到继承实例。即使显式覆盖的数值恰好与默认值相同，实例也会保留覆盖身份。清除覆盖后重新继承。实例和延迟回执都释放后，规则槽才能回收，槽重用时递增代际。

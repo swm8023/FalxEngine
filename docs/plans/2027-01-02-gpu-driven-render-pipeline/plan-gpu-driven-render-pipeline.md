@@ -144,7 +144,7 @@ Windows 实机扩大回归。`FALX_VERIFY_SWEEP=1` 运行 `cargo test --release 
 
 - [x] **Step 1:** 汇集 Windows DX12、Windows Vulkan、Android Vulkan 的真实 A/B/C 和 Web 的兼容检查。核对百万级主视图和独立实例递增序列，分别保留图像、性能和失败信息。
 - [x] **Step 2:** 重跑完整工作区、目标平台检查和编辑器类型检查，验证阶段计数、带宽与帧时口径后按已验证事实同步 wiki。
-- [ ] **Step 3:** 验证每个单元后独立 checkpoint，只提交对应的验证入口、证据和文档。保留未达标项。
+- [x] **Step 3:** 验证每个单元后独立 checkpoint，只提交对应的验证入口、证据和文档。保留未达标项。
 
 #### 复现与判定
 
