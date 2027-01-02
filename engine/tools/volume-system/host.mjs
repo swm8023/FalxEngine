@@ -45,14 +45,14 @@ export function webBrowser() {
   return chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
 }
 
-async function launchDesktop(root) {
+export async function launchDesktop(root, executable = desktop) {
   const socket = createServer();
   socket.listen(0, "127.0.0.1");
   await once(socket, "listening");
   const port = socket.address().port;
   socket.close();
   await once(socket, "close");
-  const child = spawn(desktop, [], { windowsHide: true, stdio: "ignore", env: {
+  const child = spawn(executable, [], { windowsHide: true, stdio: "ignore", env: {
     ...process.env, LOCALAPPDATA: root,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + port,
   } });

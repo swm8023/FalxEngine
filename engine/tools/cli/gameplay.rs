@@ -385,11 +385,17 @@ struct WebSdk {
     symbols: Vec<String>,
 }
 
+// Standalone cloud builds can look up the SDK without first rebuilding the
+// host. A vtable change must invalidate that lookup as well as side modules.
+fn web_sdk_tag() -> String {
+    format!("v7-abi{}", falx_runtime::gameplay::ABI)
+}
+
 fn web_id(wasm: &[u8], symbols: &[String]) -> String {
     // A symbol can change without changing its ordinal or the compact bytes.
     // Include the private mapping so an old side module cannot bind by accident.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"falx-play-v7\0");
+    digest.update(format!("falx-play-{}\0", web_sdk_tag()).as_bytes());
     digest.update(wasm);
     for symbol in symbols {
         digest.update(&[0]);
@@ -401,10 +407,9 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
-    // v6 expects the paired factory and Volume export.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.v6.json"))
+        .join(format!("{package}.{}.json", web_sdk_tag()))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -666,6 +671,22 @@ mod tests {
     use super::*;
     use falx_build::{registry::scan_store, store::DiskWorkspaceStore};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn web_sdk_and_modules_isolate_the_gameplay_abi() {
+        let abi = falx_runtime::gameplay::ABI;
+        for package in ["falx-editor", "falx-web", "falx-web-profiler"] {
+            let path = sdk_path(Path::new("."), package);
+            assert!(path.ends_with(format!("{package}.v7-abi{abi}.json")));
+        }
+        let old = hash_bytes(b"falx-play-v6\0host\0symbol");
+        let id = web_id(b"host", &["symbol".into()]);
+        assert_ne!(id, old);
+        assert_eq!(
+            id,
+            hash_bytes(format!("falx-play-v7-abi{abi}\0host\0symbol").as_bytes())
+        );
+    }
 
     const FOREST: &str = r#"// @volume Forest {"key":{"native":"game.forest"},"version":2,
 // "fields":[{"key":"density","default":{"float":0.0}}]}

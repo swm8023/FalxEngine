@@ -104,7 +104,7 @@ impl GameplayHost for Behavior {
 
 底层使用 [Rapier 0.36.1](https://docs.rs/crate/rapier3d/0.36.1)。Falx 的 [Cargo 配置](../../../Cargo.toml) 通过[兼容包](../../../engine/third_party/glam-compat-033/src/lib.rs)将上游对 glam 0.33 的引用转发给引擎内联的 0.34.3。兼容包没有向量或矩阵实现。[物理模块入口](../../../engine/runtime/physics/mod.rs) 在编译时检查向量和四元数可直接互用。升级 Rapier 时同时检查 glamx 与 nalgebra 的版本要求。
 
-Gameplay ABI 5 增加两个固定步回调。编辑器宿主、Gameplay 模块和发布包要一起重建。Profiler 可检查 Physics.Sync、Physics.Characters 和 Physics.Step。在 `ctx.physics().stats()` 中检查活跃世界的对象、休眠、接触、约束及跳过数量。
+Gameplay ABI 5 增加两个固定步回调。编辑器宿主、Gameplay 模块和发布包要一起重建。Web Play 的 SDK 缓存清单和模块标识共用带 ABI 的标签，避免单独构建云端玩法时读到旧的宿主接口。Profiler 可检查 Physics.Sync、Physics.Characters 和 Physics.Step。在 `ctx.physics().stats()` 中检查活跃世界的对象、休眠、接触、约束及跳过数量。
 
 ```powershell
 cargo test --release --locked -p falx-runtime --lib physics
@@ -119,6 +119,13 @@ node --test engine/tools/physics/players.test.mjs
 ```
 
 实拍使用安装好的 Playwright 和 Edge。截图和演示工程输出到 `build/verification/physics-demo/`。Windows 上启用 `FALX_PHYSICS_GIF` 后，另一次连续 Play 会生成 `06-play.gif`，编码需要 pwsh 和 WPF。只需截图时省略该变量。
+
+还可以让 Web 和 Windows 编辑器在点击 Play 后动态编译并加载探测脚本，检查控制台的位移和停止后返回编辑状态。使用已构建的 Web 编辑器和桌面编辑器，桌面端默认从 `dist/editor-win/FalxEditor.exe` 启动。可通过 `FALX_PHYSICS_DESKTOP` 指向独立验证版程序。
+
+```powershell
+$env:FALX_PHYSICS_TARGETS = "editor-web,editor-win"
+node --test engine/tools/physics/players.test.mjs
+```
 
 压力场景统计创建首步以及后续 180 个固定步耗时，包含步前同步与步后回写。另列全活跃、全休眠两个子集，查询单独计时。完整游戏帧还要加上显示帧的同步、渲染和其他系统耗时。
 

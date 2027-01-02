@@ -1,4 +1,5 @@
 // Build the Release CLI, then set FALX_PHYSICS_TARGETS=dx12,vulkan,web,android.
+// Optional editor-web and editor-win also exercise the dynamically loaded behavior.
 // Device execution additionally requires an explicit FALX_PHYSICS_ANDROID_SERIAL.
 // For devices with a short installation prompt, set FALX_PHYSICS_ANDROID_STAGE
 // to "prepare" first, then "device" when the phone is unlocked and attended.
@@ -10,6 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { chromium } from "playwright";
 import { physicsDemo } from "../physics-demo.mjs";
 import { start } from "../test-cli.mjs";
+import { launchDesktop, stop, webBrowser } from "../volume-system/host.mjs";
 import { extractExport } from "../zip-test-utils.mjs";
 
 const result = /physics tick=4 dynamic=7 sensors=1 dx=[\d.]+ dy=-[\d.]+ world_tick=\d+/;
@@ -112,6 +114,59 @@ async function android(t, apk) {
     assert.ok(!installed());
     t.diagnostic("Removed and verified absent: " + appId);
   }
+}
+
+for (const platform of ["editor-web", "editor-win"]) {
+  test("Gameplay module · " + platform, { skip: !targets.has(platform) }, async t => {
+    const base = resolve("build/verification");
+    await mkdir(base, { recursive: true });
+    const root = await mkdtemp(join(base, "physics-" + platform + "-"));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const project = join(root, "project");
+    await projectAt(project);
+    const server = await start(cli, ["serve", "--project", project, "--host", "127.0.0.1", "--port", "0"]);
+    let child, page, browser;
+    try {
+      if (platform === "editor-win") {
+        ({ child, browser } = await launchDesktop(root, process.env.FALX_PHYSICS_DESKTOP));
+        const pages = browser.contexts()[0].pages();
+        const startup = pages.find(p => p.url().includes("falx-start.invalid"));
+        page = pages.find(p => p.url() === "about:blank");
+        await startup.fill("#addr", new URL(server.base).host);
+        await startup.selectOption("#backend", "dx12");
+        await startup.click("#submit:enabled");
+      } else {
+        browser = await webBrowser();
+        page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+        await page.goto(server.base);
+      }
+      const errors = [];
+      page.on("pageerror", e => errors.push(e.message));
+      await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 120000 });
+      assert.match(await page.getAttribute("#viewport", "data-backend"),
+        child ? /dx12/i : /BrowserWebGpu/i);
+      await page.click('[data-dock="console"]');
+      // Desktop fetches the DLL in Rust. Only Web exposes the build request to Playwright.
+      const compiled = child ? undefined :
+        page.waitForResponse(r => new URL(r.url()).pathname === "/api/gameplay/build", { timeout: 240000 });
+      const [build] = await Promise.all([compiled, page.click("#vt-play")]);
+      if (build && !build.ok()) throw Error((await build.text()).slice(-1800));
+      await page.waitForFunction(() => document.querySelector("#logs")?.textContent.includes("physics tick=4"),
+        null, { timeout: child ? 240000 : 60000 });
+      const logs = await page.textContent("#logs");
+      assert.match(logs, result);
+      t.diagnostic(logs.match(result)[0]);
+      await page.click("#vt-stop");
+      await page.waitForSelector('#viewport[data-play-status="editing"]');
+      assert.deepEqual(errors, []);
+    } catch (error) {
+      const logs = await page?.locator("body").innerText({ timeout: 1000 }).catch(() => "");
+      throw Error([error.stack, logs?.slice(-1200), server.errors().slice(-1400)].join("\n"));
+    } finally {
+      try { await browser?.close(); }
+      finally { await Promise.all([stop(child), stop(server.process)]); }
+    }
+  });
 }
 
 for (const platform of ["dx12","vulkan","web","android"]) {
