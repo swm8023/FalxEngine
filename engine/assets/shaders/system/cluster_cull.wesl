@@ -87,6 +87,7 @@ fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_
         let ids=records[base+2u];
         scratch[gid.x*2u]=vec4<u32>(0u,missing,0u,0u);
         scratch[gid.x*2u+1u]=vec4<u32>(0u);
+        if records[base+1u].w!=0u{return;}
         if ids.z!=missing && actual[ids.z]!=ids.w{return;}
         if !inside(bitcast<vec4<f32>>(records[base]).xyz,bitcast<vec4<f32>>(records[base+1u]).xyz){return;}
         traverse(gid.x,false,0u);

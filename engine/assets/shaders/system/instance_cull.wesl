@@ -12,6 +12,7 @@
 fn cull(@builtin(global_invocation_id) id:vec3<u32>) {
     let base = 6u + id.x * 4u;
     if base + 3u >= arrayLength(&candidates) { return; }
+    if candidates[base+1u].w!=0u{return;}
     let selection = candidates[base+3u];
     if selection.x != 0xffffffffu && selected[selection.x] != selection.y { return; }
     let c = bitcast<vec4<f32>>(candidates[base]);

@@ -268,6 +268,74 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
                 }
             }
         }
+        for path in [LightingPath::TiledForward, LightingPath::Deferred] {
+            for cluster in [false, true] {
+                let mut reference = Vec::new();
+                for hiz in [false, true] {
+                    let mut renderer = PbrRenderer::default();
+                    renderer.set_lighting_path(path);
+                    renderer.set_submission_mode(Gpu);
+                    renderer.set_cluster_options(ClusterOptions {
+                        enabled: cluster,
+                        ..Default::default()
+                    });
+                    renderer.set_hiz(hiz);
+                    for step in 0..4 {
+                        frame.number += 1;
+                        let v = &mut frame.pbr_passes[0];
+                        v.target.width = if step == 3 { 161 } else { 159 };
+                        v.target.height = 91;
+                        for (i, o) in Arc::make_mut(&mut v.objects).iter_mut().enumerate() {
+                            let scale = [1.7, 0.25, 1.][i];
+                            let center = [
+                                Vec3::X * if step < 2 { 0. } else { 500. },
+                                Vec3::Z * (-2.),
+                                Vec3::X * 500.,
+                            ][i];
+                            o.model = Mat4::from_translation(center)
+                                * Mat4::from_scale(Vec3::splat(scale));
+                            o.world_center = center.to_array();
+                            o.world_extent = [scale * 0.5; 3];
+                        }
+                        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+                        let report = block_on(renderer.submission_report(&device)).unwrap();
+                        let image =
+                            block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap()))
+                                .unwrap();
+                        device.check().unwrap();
+                        if !hiz {
+                            reference.push(image);
+                            continue;
+                        }
+                        let count = report.main_shading(1);
+                        let extra: u64 = report
+                            .passes
+                            .iter()
+                            .filter(|p| p.supplementary)
+                            .map(|p| p.indirect.triangles)
+                            .sum();
+                        println!(
+                            "{target:?} {path:?} HiZ cluster={cluster} step={step} main={count:?} supplement={extra}"
+                        );
+                        assert_eq!(
+                            count.triangles,
+                            if step == 0 { 24 } else { 12 },
+                            "{report:?}"
+                        );
+                        assert_eq!(extra, if step == 2 { 12 } else { 0 }, "{report:?}");
+                        if step == 3 {
+                            assert!(report.passes.iter().all(|p| !p.supplementary));
+                        }
+                        assert!(
+                            image
+                                .iter()
+                                .zip(reference[step].iter())
+                                .all(|(a, b)| a.abs_diff(*b) <= 1)
+                        );
+                    }
+                }
+            }
+        }
     }
     // Static inputs must survive a full frame-slot rotation. The output
     // counters are reset from a retained template, including after culling.

@@ -2,6 +2,7 @@
 pub(crate) mod arena;
 pub mod clusters;
 pub mod diagnostics;
+pub(crate) mod hiz;
 pub mod lod;
 pub mod ranges;
 pub mod selection;

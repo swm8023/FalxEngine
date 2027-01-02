@@ -118,6 +118,7 @@ struct ResolvedDraw {
 #[derive(Default)]
 pub struct FrameRendererLists {
     pub(crate) clusters: clusters::ClusterOptions,
+    pub(crate) hiz: crate::render::driven::hiz::Occlusion,
     pub(crate) capture: Capture,
     pub(crate) selected: Option<gfx::Buffer>,
     pub system: RendererListSystem,
@@ -686,6 +687,7 @@ impl FrameRendererLists {
         alive_list_ids: &[u16],
         resolved: &RgResolvedResources<'_>,
     ) -> Result<()> {
+        self.hiz.prepare(device, pipeline_cache, shaders)?;
         if alive_list_ids.is_empty() {
             return Ok(());
         }
@@ -1326,6 +1328,28 @@ impl FrameRendererLists {
             let Some(culled) = view.cull.get(filter.cull_view) else {
                 continue;
             };
+            let occlusion = self
+                .hiz
+                .views
+                .get_mut(&view_idx)
+                .filter(|_| culled.kind == CullViewKind::Primary);
+            let probe = if let Some(o) = occlusion.as_ref() {
+                o.probe(
+                    device,
+                    pipeline_cache,
+                    shaders,
+                    shader_index,
+                    filter.pass_tag,
+                    list_id,
+                )?
+            } else {
+                None
+            };
+            let visibility = if probe.as_ref().is_some_and(|p| p.late()) {
+                occlusion.unwrap().later.as_mut().unwrap()
+            } else {
+                &mut *visibility
+            };
             let pass_index = self.capture.report.passes.len();
             let mut report = PassReport {
                 view_key: view.view_key,
@@ -1340,6 +1364,7 @@ impl FrameRendererLists {
                 skipped_nodes: 0,
                 tested_leaves: 0,
                 direct_items: 0,
+                supplementary: probe.as_ref().is_some_and(|p| p.supplement()),
             };
             let mode = self.capture.report.actual;
             let Some(compiled) = self.system.compiled_mut(list_id) else {
@@ -1555,6 +1580,7 @@ impl FrameRendererLists {
                                 pass_index,
                                 self.selected.as_ref(),
                                 self.clusters,
+                                probe.as_ref(),
                             )?);
                         } else {
                             let key = shader_index.compute_key("instance_cull", &[])?;
@@ -1571,12 +1597,16 @@ impl FrameRendererLists {
                                 &mut self.capture,
                                 pass_index,
                                 self.selected.as_ref(),
-                                &mut resources.cull_pages,
+                                resources,
+                                probe.as_ref(),
                             )?);
                         }
                     }
                     continue;
                 } else {
+                    if report.supplementary {
+                        continue;
+                    }
                     let mut list_has_storage = false;
                     for item in run.iter_mut() {
                         let DrawBindingMode::Storage {

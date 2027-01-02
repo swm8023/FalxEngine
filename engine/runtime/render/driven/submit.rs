@@ -74,7 +74,8 @@ pub(crate) fn encode(
     capture: &mut Capture,
     pass_index: usize,
     selection: Option<&gfx::Buffer>,
-    pages: &mut super::resident::Pages,
+    resources: &mut crate::render::draw_resources::DrawResources,
+    probe: Option<&super::hiz::Probe>,
 ) -> Result<IndirectList> {
     use gpu::BufferUsage as U;
     let mut inputs = Vec::with_capacity(96 + 64 * candidates.len());
@@ -125,10 +126,15 @@ pub(crate) fn encode(
         cursor as usize == candidates.len(),
         "missing indirect candidates",
     )?;
+    let pages = &mut resources.cull_pages;
     let uploaded = &mut capture.report.uploaded_bytes;
     let scene = pages.get(
         device,
-        "InstanceCull.Candidates",
+        if probe.is_some() {
+            "HiZ.InstanceCandidates"
+        } else {
+            "InstanceCull.Candidates"
+        },
         inputs.len(),
         U::STORAGE | U::COPY_DST,
         Some(&inputs),
@@ -159,6 +165,9 @@ pub(crate) fn encode(
         uploaded,
     )?;
     encoder.copy_buffer(&template, 0, &commands, 0, args.len() as u64);
+    if let Some(q) = probe {
+        q.encode(device, encoder, resources, &scene, cursor, 4)?;
+    }
     let group = device.bind_group(
         &pipeline.layouts[0],
         &[

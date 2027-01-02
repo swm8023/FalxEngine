@@ -209,6 +209,8 @@ pub mod builtin_uids {
             light_tiles_shader => "/engine/shaders/light_tiles" : Compute,
             instance_cull_shader => "/engine/shaders/instance_cull" : Compute,
             select_lod_shader => "/engine/shaders/select_lod" : Compute,
+            hiz_shader => "/engine/shaders/hiz" : Compute,
+            hiz_test_shader => "/engine/shaders/hiz_test" : Compute,
             cluster_cull_shader => "/engine/shaders/cluster_cull" : Compute,
             skybox_shader => "/engine/shaders/skybox" : Skybox,
             sky_atmosphere_shader => "/engine/shaders/sky-atmosphere" : PostProcess,

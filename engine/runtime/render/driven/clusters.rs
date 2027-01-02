@@ -92,6 +92,7 @@ pub(crate) fn encode(
     pass_index: usize,
     selection: Option<&gfx::Buffer>,
     options: ClusterOptions,
+    probe: Option<&super::hiz::Probe>,
 ) -> Result<IndirectList> {
     use gpu::BufferUsage as U;
     let page = &inputs[0].slice.page.buffer;
@@ -164,7 +165,11 @@ pub(crate) fn encode(
     let uploaded = &mut capture.report.uploaded_bytes;
     let records = pages.get(
         device,
-        "Cluster.Records",
+        if probe.is_some() {
+            "HiZ.ClusterCandidates"
+        } else {
+            "Cluster.Records"
+        },
         bytes.len(),
         U::STORAGE | U::COPY_DST,
         Some(&bytes),
@@ -220,6 +225,9 @@ pub(crate) fn encode(
         None,
         uploaded,
     )?;
+    if let Some(q) = probe {
+        q.encode(device, encoder, resources, &records, n, 9)?;
+    }
     for (i, (label, x)) in [
         ("ClusterCount", n.div_ceil(64)),
         ("ClusterScan", 1),

@@ -130,12 +130,18 @@ impl RenderFeature for PrePassFeature {
             "PrePassDepth"
         };
         let mut scope = graph.scope("PrePass");
+        let split=scene.reuse_depth&&crate::render::driven::hiz::plan(&mut scope,view)?;
+        for second in [false,true]{
+        if second&&!split{break;}
+        let geom_uniform=geom_uniform.clone();
+        let pass_name=if second{"PrePassSupplement"}else{pass_name};
         let reg = view.create_renderer_list(
             &mut scope,
             pass_name,
             RendererListFilter::pre_depth(CullViewId::PRIMARY, is_velocity),
         );
 
+        if second{view.frame_lists.hiz.views.get_mut(&view.view_idx).unwrap().supplement=Some(reg.list_id);}
         let user_globals_buf = view
             .prepared
             .view_pass_data
@@ -144,9 +150,9 @@ impl RenderFeature for PrePassFeature {
         let mut pass = scope.add_raster_pass(pass_name);
         crate::render::skinning::read_vertices(&mut pass);
         if let Some(vel) = scene.velocity {
-            pass.use_color_target(0, vel, AttachmentAccess::WriteClear([0.0; 4]));
+            pass.use_color_target(0, vel, if second{AttachmentAccess::ReadModifyWrite}else{AttachmentAccess::WriteClear([0.0; 4])});
         }
-        pass.use_depth_stencil(depth_target, AttachmentAccess::WriteClear(1.0));
+        pass.use_depth_stencil(depth_target, if second{AttachmentAccess::ReadModifyWrite}else{AttachmentAccess::WriteClear(1.0)});
         let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
 
         pass.execute(move |ctx| {
@@ -165,6 +171,8 @@ impl RenderFeature for PrePassFeature {
             })?;
             Ok(())
         });
+        crate::render::driven::hiz::reduce(&mut scope,view,depth_target,second||!split);
+        }
         Ok(())
     }
 }

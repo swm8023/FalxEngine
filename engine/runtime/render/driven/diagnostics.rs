@@ -35,6 +35,7 @@ pub struct PassReport {
     pub skipped_nodes: u64,
     pub tested_leaves: u64,
     pub direct_items: usize,
+    pub supplementary:bool,
 }
 
 #[derive(Default, Debug, Clone)]

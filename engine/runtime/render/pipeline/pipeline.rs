@@ -52,7 +52,9 @@ struct FrameSlot {
 #[derive(Default)]
 pub struct PbrRenderer {
     submission_mode: SubmissionMode,
-    clusters:crate::render::driven::clusters::ClusterOptions,
+    enable_hiz: bool,
+    depth_history: HashMap<u64, crate::render::driven::hiz::History>,
+    clusters: crate::render::driven::clusters::ClusterOptions,
     selection: crate::render::driven::selection::Selection,
     capture: Capture,
     device: Option<gfx::DeviceId>,
@@ -86,13 +88,28 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
-    pub fn set_cluster_options(&mut self,options:crate::render::driven::clusters::ClusterOptions){self.clusters=options;for atlas in self.atlases.values_mut(){atlas.needs_redraw=true;}}
+    pub fn set_hiz(&mut self, on: bool) {
+        if self.enable_hiz != on {
+            self.enable_hiz = on;
+            self.depth_history.clear();
+        }
+    }
+    pub fn set_cluster_options(
+        &mut self,
+        options: crate::render::driven::clusters::ClusterOptions,
+    ) {
+        self.clusters = options;
+        for atlas in self.atlases.values_mut() {
+            atlas.needs_redraw = true;
+        }
+    }
     /// Returns false while a GPU-owned history needs an asynchronous handoff.
     pub fn set_submission_mode(&mut self, mode: SubmissionMode) -> bool {
         if mode == SubmissionMode::Cpu && self.selection.gpu.is_some() {
             return false;
         }
         if self.submission_mode != mode {
+            self.depth_history.clear();
             self.submission_mode = mode;
             for atlas in self.atlases.values_mut() {
                 atlas.needs_redraw = true;
@@ -113,6 +130,7 @@ impl PbrRenderer {
                 self.selection.cpu = history;
                 self.selection.gpu = None;
             } else {
+                self.depth_history.clear();
                 self.selection = Default::default();
             }
             self.set_submission_mode(mode);
@@ -480,6 +498,7 @@ impl PbrRenderer {
             self.post_states.clear();
             self.atlases.clear();
             self.rg_cache.reset_device_resources();
+            self.depth_history.clear();
             self.selection = Default::default();
             self.device = Some(device.id());
         }
@@ -630,7 +649,10 @@ impl PbrRenderer {
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
         let mut frame_lists = FrameRendererLists::new();
-        frame_lists.clusters=self.clusters;
+        frame_lists.clusters = self.clusters;
+        frame_lists.hiz.enabled = self.enable_hiz;
+        frame_lists.hiz.number = frame.number;
+        frame_lists.hiz.histories = self.depth_history.clone();
         frame_lists.selected = selection.gpu.clone();
         frame_lists.capture.report.uploaded_bytes = selection.uploaded;
         frame_lists.capture.report.requested = self.submission_mode;
@@ -1084,6 +1106,7 @@ impl PbrRenderer {
         }
         self.selection = selection;
         self.capture = frame_lists.capture;
+        self.depth_history = frame_lists.hiz.publish();
         self.atlases = atlases;
         self.post_states = pending_post_states;
         self.last_prewarmed = self.pipeline_cache.all_draws_ready();

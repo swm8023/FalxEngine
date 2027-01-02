@@ -619,6 +619,12 @@ impl CommandEncoder {
         });
     }
 
+    /// Splice pre-recorded, same-device commands between graph passes.
+    pub(crate) fn append(&mut self,other:CommandBuffer)->Result<()>{
+        self.commands.extend(other.into_commands(self.device)?);
+        self.render_state=RenderState::default();
+        Ok(())
+    }
     pub fn finish(self) -> CommandBuffer {
         CommandBuffer {
             device: self.device,

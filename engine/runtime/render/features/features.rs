@@ -568,6 +568,8 @@ pub fn builtin_system_shader_contracts() -> Vec<SystemShaderContract> {
         crate::render::driven::submit::contract(),
         crate::render::driven::selection::contract(),
         crate::render::driven::clusters::contract(),
+        crate::render::driven::hiz::contract(),
+        crate::render::driven::hiz::test_contract(),
         crate::render::skinning::contract(),
         skybox_contract(),
         tonemap::ToneMapFeature::contract(),
