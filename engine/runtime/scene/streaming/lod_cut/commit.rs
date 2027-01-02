@@ -126,6 +126,7 @@ fn distance_payload(
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn commit_bindings(
+    mode: Option<Res<crate::render::driven::SubmissionMode>>,
     rules: Res<rules::LodRuleTable>,
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
@@ -304,6 +305,26 @@ pub(crate) fn commit_bindings(
             }
             continue;
         }
+        // Keep an extraction carrier even when the range anchor and entry
+        // have never been drawable. Preserve the outgoing ready binding above
+        // first. The carrier owns a complete palette, not the final LOD:
+        // Selection consumes the unchanged ready set for both main and shadow.
+        let candidate = candidate.or_else(|| {
+            use crate::render::driven::SubmissionMode;
+            if !matches!(
+                mode.as_deref(),
+                Some(SubmissionMode::Cpu | SubmissionMode::Gpu)
+            ) {
+                return None;
+            }
+            let submitted = payload.as_ref()?;
+            job.tiers.iter().find(|(level, graph)| {
+                submitted
+                    .tiers
+                    .iter()
+                    .any(|t| t.level == *level && t.geometry == graph.mesh && t.ready)
+            })
+        });
         if let Some(n) = node.as_mut() {
             let next = candidate.map(|(idx, _)| *idx);
             if n.active_lod() != next {

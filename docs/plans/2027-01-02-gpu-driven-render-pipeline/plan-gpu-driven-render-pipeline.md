@@ -341,7 +341,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 9: 追踪冻结帧与光栅化次序
 
 **Files:**
-- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`
+- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`
 - Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`
 
 **Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
@@ -367,7 +367,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 11: 混合实例和兼容回归
 
 **Files:**
-- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`
+- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/tools/shader-build/synthesize.rs`、`engine/assets/shaders/system/velocity.wesl`、`engine/assets/shaders/system/select_lod.wesl`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/scene_draw/object_storage.rs`
 - Verify: `engine/launchers/web/Cargo.toml`、`engine/tools/render-depth.test.mjs`、`engine/runtime/render/driven.rs`
 
 **Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
@@ -375,6 +375,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 - [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。 增加三档仅中档先就绪及异步到达、临时兼容切换双向 105 米、历史速度、单面负缩放与阴影和独立引用容量的失败回归。
 - [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。
 - [ ] **Step 3:** 独立 checkpoint 可复现入口及证据。
+
+**首次加载。** `cargo test --release --locked -p falx-runtime --lib -- scene::streaming::lod_cut render::sync` 通过 46 项，忽略 1 项。在 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 中，目标 0、入口 2 均未就绪，只有 1 可用时，修复前提取为 0 个实例。完整绑定作提取载体后，按 1、2、0 到达的三次提交均有同一实例，投影标记、材质和候选档可查。此处只覆盖流送到 RenderScene。
 
 ### Task 12: 复跑批准稿验收
 

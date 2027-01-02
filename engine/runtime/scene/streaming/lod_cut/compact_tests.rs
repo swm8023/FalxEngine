@@ -393,6 +393,62 @@ fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
 }
 
 #[test]
+fn driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive() {
+    use crate::render::{driven::SubmissionMode, sync::RenderScene};
+    let mut w = World::new(WorldId(182));
+    w.ecs.insert_resource(SubmissionMode::Gpu);
+    let mut manager = AssetLifecycleManager::default();
+    let store = AssetStore::default();
+    let (mut model, spec) = tower();
+    model.lod.entry_lod = 2;
+    materials(&store);
+    upload(&store, &mut manager, "G1", 2);
+    let e = w.ecs.spawn(crate::scene::Pose::default()).id();
+    install_source_model(&mut w.ecs, e, &model, spec, None).unwrap();
+    let mut scene = RenderScene::new(WorldId(182));
+    let mut key = None;
+    for (stage, ready) in [(0, vec![1]), (1, vec![1, 2]), (2, vec![0, 1, 2])] {
+        if stage == 1 {
+            upload(&store, &mut manager, "G2", 1);
+        }
+        if stage == 2 {
+            upload(&store, &mut manager, "G0", 3);
+        }
+        frame(&mut w, &store, &mut manager, 10.);
+        let binding = w.ecs.get::<MeshBinding>(e).unwrap();
+        let payload = binding.2.as_ref().unwrap();
+        assert_eq!(payload.entry, 2);
+        assert_eq!(w.ecs.get::<LodState>(e).unwrap().target_lod(), Some(0));
+        assert_eq!(
+            payload
+                .tiers
+                .iter()
+                .filter(|t| t.ready)
+                .map(|t| t.level)
+                .collect::<Vec<_>>(),
+            ready
+        );
+        scene
+            .apply_delta(extract_world_delta(&mut w, &store))
+            .unwrap();
+        let snapshot = scene.draw_items_snapshot();
+        assert_eq!(snapshot.len(), 1, "lost resident tier at stage {stage}");
+        let draw = &snapshot[0];
+        assert_eq!(*key.get_or_insert(draw.object_key), draw.object_key);
+        assert!(draw.cast_shadow);
+        let selection = draw.source.payload.as_ref().unwrap();
+        assert_eq!(
+            selection.select(100., 1., Some(1)),
+            Some(if stage == 2 { 0 } else { 1 })
+        );
+        if stage == 0 {
+            assert_eq!(draw.mesh.uid, uid("G1"));
+            assert_eq!(draw.materials[0].unwrap().uid, uid("frost"));
+        }
+    }
+}
+
+#[test]
 fn driven_streaming_distances_work_once_per_static_source_range() {
     use crate::render::driven::SubmissionMode;
     let mut w = World::new(WorldId(177));
