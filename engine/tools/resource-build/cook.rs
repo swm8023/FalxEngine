@@ -43,7 +43,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v14: strict logical model sources, unified versioned Map + Cell output.
 // v15: Volume source graph checks, spatial bounds and persistent ownership.
 // v16: Real shader default_render_state / @lock_static_switches resolution and cook-time ghost texture cleanup.
-pub const COOKER_VERSION: u32 = 16;
+// v17: shared, versioned Hybrid mesh geometry and model cluster opt-out.
+pub const COOKER_VERSION: u32 = 17;
 pub mod map;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
@@ -147,7 +148,7 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
 // Invalidate only the affected sub-asset kind within a shared model source.
 fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
     match kind {
-        ResourceKind::Mesh => format!("mesh-slots4:{rule}"),
+        ResourceKind::Mesh => format!("mesh-hybrid{}:{rule}", falx_runtime::fileloader::hybrid::HYBRID_VERSION),
         ResourceKind::AnimationClip => format!("clip-anm3:{rule}"),
         // Older embedded materials dropped the StandardLit coat and glass masks.
         ResourceKind::Material => format!("mat-layer-maps1:{rule}"),
@@ -248,6 +249,7 @@ pub fn cook_record_uncached(
         platform,
         &settings,
         &|p| store.read_file(p),
+        &mut |p, bytes| store.publish_immutable(p, bytes),
         &|path, max_bytes| {
             if !store.exists(path) {
                 return Ok(None);
@@ -325,6 +327,7 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
     platform: CookPlatform,
     settings: &TextureSettings,
     read_rel: &dyn Fn(&str) -> Result<Vec<u8>>,
+    publish_geometry: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     read_companion: &dyn Fn(&str, usize) -> Result<Option<T>>,
 ) -> Result<CookedAsset> {
     if record.meta_file.is_none() {
@@ -442,8 +445,15 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
                             record.source_file
                         ))
                     })?;
-                    let mut mesh = mesh_entry.mesh.clone();
                     let info = imported_geometry(mesh_entry, &model_meta);
+                    let mut mesh = imported.meshes.into_iter().nth(sub_index).unwrap().mesh;
+                    crate::hybrid_cache::resolve_geometry(
+                        crate::hybrid_cache::source_geometry(&record.source_file, sub_index),
+                        &mut mesh,
+                        &model_meta,
+                        read_rel,
+                        publish_geometry,
+                    )?;
                     for (submesh, slot) in mesh.submeshes.iter_mut().zip(info.ranges) {
                         submesh.slot_id = slot.id;
                         submesh.default_material = slot.default_material;
@@ -837,7 +847,7 @@ impl<'a> LazyCooker<'a> {
             .get(uid)
             .filter(|r| r.kind == ResourceKind::Texture && !r.is_builtin)
             .ok_or_else(|| Error(format!("unregistered preview texture {uid}")))?;
-        match self.cook_uncached(record, platform)? {
+        match self.cook_uncached(record, platform, &mut |_, _| Ok(()))? {
             CookedAsset::Texture(tex) => Ok(tex),
             _ => Err(Error(format!("invalid preview texture {uid}"))),
         }
@@ -887,7 +897,15 @@ impl<'a> LazyCooker<'a> {
             index = load_index(self.files);
             graph
         } else {
-            self.cook_uncached(&record, platform)?
+            let mut derived = None;
+            let asset = self.cook_uncached(&record, platform, &mut |path, bytes| {
+                derived = Some((path.to_owned(), bytes.to_vec()));
+                Ok(())
+            })?;
+            if let Some((path, bytes)) = derived {
+                self.files.insert(path, bytes);
+            }
+            asset
         };
         let encoded = encode_fcook_storage(&cooked)?;
         let content_hash = hex_encode(&sha256(&encoded));
@@ -928,7 +946,12 @@ impl<'a> LazyCooker<'a> {
         })
     }
 
-    fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
+    fn cook_uncached(
+        &self,
+        record: &AssetRecord,
+        platform: CookPlatform,
+        publish_geometry: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<CookedAsset> {
         if record.kind == ResourceKind::Scene {
             return volume::cook_scene(self.registry, record, |p| self.read_file(p));
         }
@@ -953,6 +976,7 @@ impl<'a> LazyCooker<'a> {
             platform,
             &self.texture_settings()?,
             &|p| self.read_file(p),
+            publish_geometry,
             &|path, _| Ok(self.files.get(path)),
         )
     }

@@ -723,6 +723,7 @@ fn model(size: f32) -> MeshDefinition {
     lod.entry_lod = 1;
     lod.thresholds = vec![10., 90.];
     MeshDefinition {
+        cluster_rendering: true,
         uid: uid("building"),
         aabb_min: [-size; 3],
         aabb_max: [size; 3],

@@ -183,6 +183,7 @@ pub fn skin_mesh_for_thumbnail(
         .collect();
 
     MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,
@@ -518,6 +519,7 @@ mod tests {
             compute_aabb(vertices.iter().map(|v| Vec3::from_array(v.position)));
         let index_count = indices.len() as u32;
         MeshAsset {
+            hybrid: None,
             binding: Some(Box::new(Binding { rig, weights })),
             morph_targets: Some(morph_targets),
             vertices,

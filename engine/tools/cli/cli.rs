@@ -1043,6 +1043,7 @@ mod tests {
         let aabb_min = [-radius, -half_h, -radius];
         let aabb_max = [radius, half_h, radius];
         MeshAsset {
+            hybrid: None,
             binding: None,
             morph_targets: None,
             vertices,
@@ -1103,6 +1104,7 @@ mod tests {
         let aabb_min = [-radius, -radius, -radius];
         let aabb_max = [radius, radius, radius];
         MeshAsset {
+            hybrid: None,
             binding: None,
             morph_targets: None,
             vertices,

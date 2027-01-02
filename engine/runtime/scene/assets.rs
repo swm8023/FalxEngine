@@ -268,6 +268,7 @@ fn estimate_mesh_bytes(m: &MeshAsset) -> u64 {
         (b.weights.len() as u64) * 32 + (b.rig.nodes.len() as u64) * 128
     });
     verts + idx + weights + (m.submeshes.len() as u64) * 96
+        + m.hybrid.as_ref().map_or(0, |h| h.bytes())
 }
 
 fn estimate_texture_bytes(t: &TextureAsset) -> u64 {
@@ -1322,6 +1323,7 @@ fn fallback_quad_mesh(
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
     MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,
@@ -1457,6 +1459,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
         }
     }
     MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,

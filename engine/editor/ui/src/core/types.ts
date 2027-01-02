@@ -40,6 +40,7 @@ export interface ModelDocument {
 export interface MeshProjection {
   model: {
     uid: string;
+    cluster_rendering?: boolean;
     aabb_min: number[];
     aabb_max: number[];
     slots: MeshSlot[];

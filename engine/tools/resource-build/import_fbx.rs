@@ -1072,6 +1072,7 @@ fn extract_mesh(
 
     let variants = vec![BTreeMap::new(); submeshes.len()];
     let mesh = MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,

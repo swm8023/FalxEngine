@@ -76,7 +76,8 @@ impl ShadowBlocks {
         let mut submeshes = Vec::with_capacity(mesh.submeshes.len());
         let mut abs_max = Vec3::ZERO;
         // Bound the work even for assets with many overlapping ranges.
-        let mut remaining = mesh.indices.len();
+        let ordered = mesh.ordered_indices();
+        let mut remaining = ordered.len();
         for sub in &mesh.submeshes {
             if sub.index_count < MIN_INDICES {
                 submeshes.push(Box::default());
@@ -87,7 +88,7 @@ impl ShadowBlocks {
             }
             remaining = remaining.checked_sub(sub.index_count as usize)?;
             let end = sub.first_index.checked_add(sub.index_count)?;
-            let indices = mesh.indices.get(sub.first_index as usize..end as usize)?;
+            let indices = ordered.get(sub.first_index as usize..end as usize)?;
             let mut blocks = Vec::with_capacity(sub.index_count.div_ceil(BLOCK_INDICES) as usize);
             for chunk in indices.chunks(BLOCK_INDICES as usize) {
                 let mut min = Vec3::splat(f32::INFINITY);

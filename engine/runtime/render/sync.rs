@@ -802,6 +802,7 @@ mod tests {
             extra_uv: [0.0; 4],
         };
         MeshAsset {
+            hybrid: None,
             binding: None,
             morph_targets: None,
             vertices: vec![v; 3],

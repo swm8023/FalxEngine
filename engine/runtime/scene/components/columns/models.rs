@@ -83,6 +83,9 @@ fn write_model(model: &ModelTableEntry, file: &impl FileWriter) -> Result<Vec<u8
     }
     out.f32(m.lod.lod_range.unwrap_or(0.));
     write_rule(&mut out, &RuleTableEntry::from_defaults(&m.lod));
+    if !m.cluster_rendering {
+        out.bool(false);
+    }
     Ok(out.0)
 }
 
@@ -104,6 +107,8 @@ fn read_model(row: &[u8], deps: &[Dependency]) -> Result<(u64, MeshDefinition)> 
     })?;
     let range = r.f32()?;
     let rule = read_rule(&mut r)?;
+    // Older model rows end after the rule. New rows only append the opt-out.
+    let cluster_rendering = r.remaining() == 0 || r.bool()?;
     r.done()?;
     let lod = MeshLodDefaults {
         lod_range: (range != 0.).then_some(range),
@@ -115,6 +120,7 @@ fn read_model(row: &[u8], deps: &[Dependency]) -> Result<(u64, MeshDefinition)> 
     };
     let model = MeshDefinition {
         uid,
+        cluster_rendering,
         aabb_min,
         aabb_max,
         slots,

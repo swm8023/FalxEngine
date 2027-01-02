@@ -68,6 +68,7 @@ pub(super) fn assets() -> AssetStore {
     store.upsert_mesh(
         MESH,
         Arc::new(MeshAsset {
+            hybrid: None,
             binding: Some(Box::new(Binding {
                 rig,
                 weights: vec![],

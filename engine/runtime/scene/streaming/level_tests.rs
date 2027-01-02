@@ -55,6 +55,7 @@ fn v8_level_from_mount_keeps_local_tables_and_placement() {
         ModelTableEntry {
             version: "v1".into(),
             definition: MeshDefinition {
+                cluster_rendering: true,
                 uid: renderer.mesh,
                 aabb_min: [-1.; 3],
                 aabb_max: [1.; 3],

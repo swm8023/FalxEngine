@@ -74,6 +74,18 @@ export function MeshDefinitionEditor({ uid, disabled = false }: { uid: string; d
         <span className="ins-kv-muted">assets/meshes/{uid}.mesh.toml</span>
       </PropertyRow>
 
+      <PropertyRow label="支持 Cluster 渲染">
+        <input
+          type="checkbox"
+          aria-label="支持 Cluster 渲染"
+          disabled={busy}
+          checked={model.cluster_rendering ?? true}
+          onChange={(e) => {
+            const enabled = e.currentTarget.checked;
+            update((m) => { m.cluster_rendering = enabled; });
+          }}
+        />
+      </PropertyRow>
       <PropertyRow label="最大距离" rowClass="stack-narrow">
         <div className="mesh-line">
           <label className="fx-checkbox">

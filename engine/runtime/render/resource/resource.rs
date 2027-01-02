@@ -45,6 +45,7 @@ pub(crate) struct GpuMorphData {
 
 #[derive(Clone)]
 pub struct GpuMesh {
+    pub hybrid: Option<Arc<crate::fileloader::hybrid::HybridGeometry>>,
     pub(crate) weights: Option<(gfx::Buffer, usize, u64)>,
     pub(crate) morph: Option<GpuMorphData>,
     pub(crate) skin_bounds: Option<Arc<SkinBounds>>,
@@ -959,7 +960,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
     for v in &asset.vertices {
         v.write_bytes(&mut vbytes);
     }
-    let ibytes: Vec<u8> = asset.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let ibytes: Vec<u8> = asset.ordered_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
     let mut usage = gpu::BufferUsage::VERTEX | gpu::BufferUsage::COPY_DST;
     let mut weights = None;
     if let Some(binding) = asset.binding.as_deref().filter(|v| !v.weights.is_empty()) {
@@ -1045,6 +1046,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         })
         .map(Arc::new);
     Ok(GpuMesh {
+        hybrid: asset.hybrid.clone(),
         weights,
         morph,
         skin_bounds,

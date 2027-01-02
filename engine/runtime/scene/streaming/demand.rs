@@ -1012,6 +1012,7 @@ mod tests {
         store.upsert_mesh(
             skeleton,
             Arc::new(MeshAsset {
+                hybrid: None,
                 binding: Some(Box::new(Binding {
                     rig,
                     weights: vec![],

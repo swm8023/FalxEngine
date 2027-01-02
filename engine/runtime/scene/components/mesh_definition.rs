@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct MeshDefinition {
     pub uid: AssetUid,
+    #[serde(default = "cluster_default")]
+    pub cluster_rendering: bool,
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
     pub slots: Vec<MaterialSlot>,
@@ -91,6 +93,10 @@ fn invalid(file: &str, entity: u32, lod: usize, field: impl std::fmt::Display) -
     ))
 }
 
+fn cluster_default() -> bool {
+    true
+}
+
 impl MeshDefinition {
     /// Construct a single-geometry model from a named renderer without mutating the record.
     pub fn from_record<'a>(
@@ -133,6 +139,7 @@ impl MeshDefinition {
         }
         let mut model = Self {
             uid,
+            cluster_rendering: true,
             aabb_min: [f32::INFINITY; 3],
             aabb_max: [f32::NEG_INFINITY; 3],
             slots: Vec::new(),

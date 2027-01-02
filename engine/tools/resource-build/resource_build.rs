@@ -3,6 +3,7 @@ mod animation_graph;
 pub mod compact_toml;
 pub mod compress;
 pub mod cook;
+mod hybrid_cache;
 pub mod ibl;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod import_fbx;

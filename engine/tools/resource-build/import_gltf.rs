@@ -508,6 +508,7 @@ pub fn import_gltf(
             };
 
             let mesh = MeshAsset {
+                hybrid: None,
                 binding: None,
                 morph_targets,
                 vertices: all_verts,
@@ -1350,6 +1351,7 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
         })
         .collect();
     MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,
@@ -1403,6 +1405,7 @@ fn build_quad_mesh(
         })
         .collect();
     MeshAsset {
+        hybrid: None,
         binding: None,
         morph_targets: None,
         vertices,

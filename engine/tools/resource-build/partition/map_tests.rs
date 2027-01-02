@@ -343,6 +343,7 @@ fn tower() -> ResolvedInput {
         default_material: material,
     };
     let definition = MeshDefinition {
+        cluster_rendering: true,
         uid: uid(1),
         aabb_min: [-2.; 3],
         aabb_max: [2.; 3],

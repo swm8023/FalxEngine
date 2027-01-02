@@ -45,6 +45,7 @@ const MESH_RIG_BINARY_VERSION: u32 = 6;
 const MESH_MORPH_VERSION: u32 = 7;
 const MESH_COLOR_VERSION: u32 = 3;
 const MESH_SLOTS_VERSION: u32 = 5;
+const MESH_HYBRID_VERSION: u32 = 8;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
@@ -137,6 +138,7 @@ pub struct SubMesh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
+    pub hybrid: Option<std::sync::Arc<super::hybrid::HybridGeometry>>,
     pub binding: Option<Box<crate::rig::Binding>>,
     pub morph_targets: Option<MorphTargets>,
     pub vertices: Vec<MeshVertex>,
@@ -232,6 +234,9 @@ impl MeshAsset {
         if let Some(morphs) = &self.morph_targets {
             morphs.validate(self.vertices.len())?;
         }
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.validate(self)?;
+        }
         Ok(())
     }
 
@@ -251,7 +256,7 @@ impl MeshAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
-        w.u32(MESH_SLOTS_VERSION);
+        w.u32(if self.hybrid.is_some() { MESH_HYBRID_VERSION } else { MESH_SLOTS_VERSION });
         let has_morphs = self.morph_targets.as_ref().is_some_and(|m| !m.is_empty());
         let colors = self.binding.is_some()
             || has_morphs
@@ -347,6 +352,9 @@ impl MeshAsset {
             w.u32(encoded.len() as u32);
             w.bytes(&encoded);
         }
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.write(&mut w);
+        }
         Ok(w.0)
     }
 
@@ -360,7 +368,8 @@ impl MeshAsset {
         // Older assets stored only the vertex layout version. Preserve their
         // positional semantics until a re-cook supplies stable slot identities.
         let format = r.u32()?;
-        let version = if format == MESH_SLOTS_VERSION {
+        let has_slots = matches!(format, MESH_SLOTS_VERSION | MESH_HYBRID_VERSION);
+        let version = if has_slots {
             r.u32()?
         } else {
             format
@@ -412,7 +421,7 @@ impl MeshAsset {
             indices.push(r.u32()?);
         }
         let mut slots = Vec::new();
-        if format == MESH_SLOTS_VERSION {
+        if has_slots {
             let count = r.u32()? as usize;
             ensure(
                 count > 0 && count <= MAX_SUBMESHES,
@@ -438,7 +447,7 @@ impl MeshAsset {
         let mut submeshes = Vec::with_capacity(scount);
         for _ in 0..scount {
             let name = r.string(256)?;
-            let slot = if format == MESH_SLOTS_VERSION {
+            let slot = if has_slots {
                 Some(
                     slots
                         .get(r.u32()? as usize)
@@ -515,8 +524,14 @@ impl MeshAsset {
         } else {
             None
         };
+        let hybrid = if format == MESH_HYBRID_VERSION {
+            Some(std::sync::Arc::new(super::hybrid::HybridGeometry::read(&mut r, indices.len())?))
+        } else {
+            None
+        };
         r.done()?;
         let mesh = Self {
+            hybrid,
             binding,
             morph_targets,
             vertices,
@@ -2565,6 +2580,7 @@ mod tests {
         let anim_uid = AssetUid::deterministic("test", "/assets/models/hero.idle");
 
         let mesh = MeshAsset {
+            hybrid: None,
             binding: None,
             morph_targets: None,
             vertices: vec![

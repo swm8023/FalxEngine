@@ -437,6 +437,7 @@ impl MeshBuilder {
         };
         let index_count = self.indices.len() as u32;
         MeshAsset {
+            hybrid: None,
             binding: None,
             morph_targets: None,
             vertices: self.vertices,

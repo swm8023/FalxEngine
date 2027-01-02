@@ -481,6 +481,7 @@ impl MeshRenderer {
                 "geometry",
                 key,
                 MeshDefinition {
+                    cluster_rendering: true,
                     uid: spec.mesh,
                     aabb_min: [-0.5; 3],
                     aabb_max: [0.5; 3],

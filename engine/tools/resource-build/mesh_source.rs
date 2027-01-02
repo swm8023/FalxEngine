@@ -63,7 +63,7 @@ pub fn refresh_definitions(
         .transpose()?
         .and_then(|m| m.model);
     // Project every root and sub-asset from one decode, without cloning vertices.
-    let imported = crate::import_model_source(
+    let mut imported = crate::import_model_source(
         source,
         &store.read_file(source)?,
         meta.scale,
@@ -84,12 +84,20 @@ pub fn refresh_definitions(
         let index = record.sub_index.unwrap_or(0) as usize;
         let mesh = imported
             .meshes
-            .get(index)
+            .get_mut(index)
             .ok_or_else(|| Error(format!("{source}: missing mesh sub-asset index {index}")))?;
+        crate::hybrid_cache::resolve_geometry(
+            crate::hybrid_cache::source_geometry(source, index),
+            &mut mesh.mesh,
+            &meta,
+            &|path| store.read_file(path),
+            &mut |path, bytes| store.publish_immutable(path, bytes),
+        )?;
         let project = |meta| geometry_model(uid, &crate::cook::imported_geometry(mesh, meta));
         let mut model = project(&meta)?;
         let baseline = old.as_ref().map(project).transpose()?;
         if let Some(old) = prior {
+            model.cluster_rendering = old.cluster_rendering;
             model.lod = old.lod.clone();
             for slot in &mut model.slots {
                 if let Some(previous) = old.slots.iter().find(|s| s.id == slot.id) {

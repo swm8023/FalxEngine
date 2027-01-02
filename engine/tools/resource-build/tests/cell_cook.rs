@@ -3,7 +3,6 @@ use falx_build::{
     mesh_source::geometry_model,
     meta::CookPlatform,
     partition::{BuiltMap, CellBuild, ColumnCook},
-    project::SceneToml,
     registry::{AssetRecord, AssetRegistry},
 };
 use falx_runtime::{
@@ -431,21 +430,28 @@ fn final_layout_uses_inherited_lod_and_preserves_explicit_defaults() -> Result<(
     model.uid = uid(90);
     assets.models.insert(model.uid, model.clone());
     model.uid = uid(91);
+    model.cluster_rendering = false;
     model.lod.lod_range = Some(300.);
     assets.models.insert(model.uid, model);
     let mut doc = scene(vec![row(10, None, 9), row(11, None, 10)]);
     doc.entities[1].put(score(312));
-    let source = SceneToml::parse(
-        "small-scene",
-        include_bytes!("../../../../examples/small-scene/assets/scenes/main.scene.toml"),
-    )?;
-    doc.entities.extend(
-        source
-            .entities
-            .iter()
-            .filter(|r| r.components.contains_key(LightSpec::KEY))
-            .cloned(),
-    );
+    // This round trip must also run in an isolated worktree without private examples.
+    use falx_runtime::fileloader::cooked::LightKind;
+    for (id, kind, intensity, range) in [
+        (2, LightKind::Directional, 3.2, 40.),
+        (3, LightKind::Point, 6.5, 9.),
+        (4, LightKind::Spot, 8., 12.),
+    ] {
+        let mut light = row(id, None, id - 1);
+        light.put(LightSpec {
+            kind,
+            intensity,
+            range,
+            cast_shadow: id == 2,
+            ..Default::default()
+        });
+        doc.entities.push(light);
+    }
     for (id, model) in [(20, 90), (21, 91), (22, 91), (23, 90)] {
         let mut r = row(id, None, id);
         r.put(MeshRendererSpec::new(uid(model)));
@@ -502,6 +508,10 @@ fn final_layout_uses_inherited_lod_and_preserves_explicit_defaults() -> Result<(
             Some(&assets.models[&model])
         );
         assert_eq!(descriptors.resolve(renderer, 0, &[])?.geometry, mesh);
+        assert_eq!(
+            descriptors.get(renderer.handle()).unwrap().cluster_rendering,
+            model == uid(90)
+        );
         assert_eq!(
             world.get::<Lod>(entity).map(Lod::max_range),
             (model == uid(91)).then_some(300.)

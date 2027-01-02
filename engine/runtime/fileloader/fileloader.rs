@@ -5,6 +5,7 @@ pub mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod release;
 pub mod cooked;
+pub mod hybrid;
 pub mod ecs_asset;
 pub mod material_v2;
 pub mod morph_codec;
