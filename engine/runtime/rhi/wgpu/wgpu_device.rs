@@ -248,6 +248,27 @@ impl WgpuDevice {
         surface: Option<wgpu::Surface<'static>>,
         backend: wgpu::Backend,
     ) -> Result<Self> {
+        // Pin offline measurements to the same physical GPU across backends.
+        // Never change the windowed host or silently substitute another adapter.
+        #[cfg(all(windows, feature = "profiler"))]
+        if surface.is_none()
+            && let Ok(name) = std::env::var("FALX_VERIFY_ADAPTER")
+        {
+            let adapter = instance
+                .enumerate_adapters(wgpu::Backends::all())
+                .await
+                .into_iter()
+                .find(|a| {
+                    let info = a.get_info();
+                    info.backend == backend && info.name == name
+                })
+                .ok_or_else(|| error(format!("{backend:?} adapter not found: {name}")))?;
+            let (device, queue) = Self::request_device(&adapter, backend).await?;
+            if backend == wgpu::Backend::Dx12 && !Self::supports_dxil(&device) {
+                return Err(error(format!("{name} does not support Shader Model 6.0")));
+            }
+            return Self::from_device(adapter, device, queue, None);
+        }
         #[cfg(windows)]
         if backend == wgpu::Backend::Dx12 {
             // With FXC, wgpu also exposes SM5.1-only adapters. Preserve the

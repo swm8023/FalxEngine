@@ -342,12 +342,12 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Files:**
 - Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`、`engine/assets/shaders/include/gbuffer.wesl`、`engine/assets/shaders/include/passes.wesl`、`engine/runtime/rhi/wgpu/gpu_device.rs`
-- Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`
+- Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`、`engine/tools/shader-build/tests/indirect_gpu.rs`
 
 **Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
 
 - [x] **Step 1:** 从已推送的 `045351f` 开始。仅把源文件复制到既有验证目录。按 Task 8 的 `driven_scene`、`driven_verify::project` 入口，分离三路重复性和冻结后的差异点，保留关闭细筛与打开细筛的独立对照。诊断组不计入流水帧时。
-- [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。
+- [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。 用相同深度的双层索引图元验证五附件下的直接、间接顺序，隔离对象、Compute 和材质。
 - [ ] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
 
 **冻结诊断入口。** 在 Task 8 的实景命令上同时指定 `FALX_VERIFY_SMOKE=1` 与 `FALX_VERIFY_TRACE=1`。按 A、B、仅 Instance 的 C、含 Cluster 的 C、含 Cluster 与 Hi-Z 的 C 各自重复建相同输入并抓取主色、BaseColor、主深度和可采阴影。诊断像素按屏幕中心列出候选三角形，不能以 CPU 浮点交点代替实际遮挡结果。初始 DX12 College 各自重复均为零差异，后四路相对 A 主色依次为 4、6、12、12 像素，BaseColor 依次为 4、4、5、5，主深度逐位相同。保留失败结果继续定位。
@@ -426,3 +426,5 @@ PA2373 的 `driven_probe` 在同样的 8,192 实例、每 8 个移动 1 个的�
 - [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。 通过 `FALX_VERIFY_ADAPTER` 在 Windows 离屏验证中指定适配器全名，找不到或不满足要求则报错。保留默认卡 Intel 与 RTX 5070 的独立实测。
 - [ ] **Step 2:** 同步已验证行为，运行 plan 与 wiki 校验和差异检查，按单元 checkpoint。
 - [ ] **Step 3:** 核对已推送基点、远端和主工作树隔离状态。按实际验收结果执行 finalize，保留未合入分支，禁止强推、重置或处理其他工作树。
+
+**同机选卡。** Windows Core Ultra 9 285，默认适配器 `Intel(R) Graphics` 32.0.101.8724，另有 `NVIDIA GeForce RTX 5070` 32.0.16.2101。对 `city-gpu` 和 `driven-verify` 启用的 Windows profiler 离屏测试，将 `FALX_VERIFY_ADAPTER` 设为上述任一全名；不设时保留原选择。两张卡的 `indirect_gpu` 中 `compute_indexed_indirect` 各自跨两后端通过，指定不存在的设备时以 `adapter not found` 失败，无隐式替换。窗口、Web 和 Android 不受选卡参数影响。
