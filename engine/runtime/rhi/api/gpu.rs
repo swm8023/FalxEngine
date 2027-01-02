@@ -412,6 +412,7 @@ pub enum RenderCommand {
     StencilRef(u32),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
+    DrawIndexedIndirect(Buffer, u64),
 }
 
 #[doc(hidden)]
@@ -746,6 +747,18 @@ impl RenderPass<'_> {
         self.0
             .push(RenderCommand::DrawIndexed(indices, base_vertex, instances));
     }
+
+    /// One indexed draw. The producer writes five 32-bit words in API order:
+    /// index count, instance count, first index, signed base vertex, zero first instance.
+    pub fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64) -> Result<()> {
+        ensure(self.1.index.is_some(), "indirect draw requires an index buffer")?;
+        ensure(
+            offset.is_multiple_of(4) && offset.checked_add(INDEXED_ARGS_BYTES).is_some(),
+            "invalid indexed indirect argument offset",
+        )?;
+        self.0.push(RenderCommand::DrawIndexedIndirect(args.clone(), offset));
+        Ok(())
+    }
 }
 
 pub struct ComputePass<'a>(&'a mut Vec<ComputeCommand>);
@@ -846,9 +859,26 @@ pub trait Surface {
     }
 }
 
+pub const INDEXED_ARGS_BYTES: u64 = 5 * 4;
+
+/// Limits actually granted by the device. No multi-draw, first-instance or
+/// indirect-count feature is required by the single-draw path.
+#[derive(Clone, Copy, Debug)]
+pub struct IndirectLimits {
+    pub vertex_storage: bool,
+    pub storage_buffers_per_stage: u32,
+    pub storage_binding_bytes: u64,
+    pub storage_offset_alignment: u32,
+    pub workgroups_per_dimension: u32,
+    pub workgroup_size_x: u32,
+}
+
 pub trait Device {
     fn id(&self) -> DeviceId;
     fn capabilities(&self) -> Capabilities;
+    fn indirect_limits(&self) -> Option<IndirectLimits> {
+        None
+    }
     fn supports_texture(&self, format: Format, usage: TextureUsage) -> bool;
     fn buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer>;
     fn labeled_buffer(&self, _label: &str, size: u64, usage: BufferUsage) -> Result<Buffer> {
@@ -931,6 +961,26 @@ pub trait Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_indirect_preserves_offsets_and_rejects_invalid_ranges() {
+        let id = DeviceId::allocate();
+        let mut encoder = CommandEncoder::new(id);
+        let args = Buffer::new(id, [0u32; 10]);
+        let mut pass = encoder.render_pass(RenderPassDesc {
+            label: "indirect", colors: &[], depth: None,
+        });
+        assert!(pass.draw_indexed_indirect(&args, 0).is_err());
+        pass.set_index_buffer(&Buffer::new(id, 1u32), 0..12, IndexFormat::U32);
+        assert!(pass.draw_indexed_indirect(&args, 2).is_err());
+        assert!(pass.draw_indexed_indirect(&args, u64::MAX - 3).is_err());
+        pass.draw_indexed_indirect(&args, 0).unwrap();
+        pass.reborrow().draw_indexed_indirect(&args, 20).unwrap();
+        assert!(matches!(&pass.0[1..], [
+            RenderCommand::DrawIndexedIndirect(a, 0),
+            RenderCommand::DrawIndexedIndirect(b, 20)
+        ] if a.same_resource(b) && a.same_resource(&args)));
+    }
 
     #[test]
     fn pass_reuses_only_unchanged_draw_state_including_reborrows() {

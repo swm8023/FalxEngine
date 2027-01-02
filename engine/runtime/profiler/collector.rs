@@ -84,6 +84,8 @@ pub struct GpuScopeInput<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderingFrameCounts {
     pub draw_calls: u32,
+    /// Included in draw_calls. Indirect triangle totals require separate GPU statistics.
+    pub indirect_draw_calls: u32,
     pub triangles: u64,
     pub dispatches: u32,
     pub render_passes: u32,

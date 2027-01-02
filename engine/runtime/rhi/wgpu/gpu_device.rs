@@ -872,6 +872,20 @@ impl gpu::Device for WgpuDevice {
         self.id
     }
 
+    fn indirect_limits(&self) -> Option<gpu::IndirectLimits> {
+        use wgpu::DownlevelFlags as Flags;
+        let limits = &self.limits;
+        self.downlevel.contains(Flags::COMPUTE_SHADERS | Flags::INDIRECT_EXECUTION)
+            .then_some(gpu::IndirectLimits {
+                vertex_storage: self.downlevel.contains(Flags::VERTEX_STORAGE),
+                storage_buffers_per_stage: limits.max_storage_buffers_per_shader_stage,
+                storage_binding_bytes: limits.max_storage_buffer_binding_size,
+                storage_offset_alignment: limits.min_storage_buffer_offset_alignment,
+                workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+                workgroup_size_x: limits.max_compute_workgroup_size_x.min(limits.max_compute_invocations_per_workgroup),
+            })
+    }
+
     fn capabilities(&self) -> gpu::Capabilities {
         let limits = &self.limits;
         let features = self.enabled_features;
@@ -1685,6 +1699,24 @@ impl WgpuDevice {
                         );
                     }
                     pass.draw(vertices.clone(), instances.clone())
+                }
+                gpu::RenderCommand::DrawIndexedIndirect(buffer, offset) => {
+                    let raw = buffer.get::<wgpu::Buffer>(self.id)?;
+                    ensure(
+                        self.downlevel.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+                            && raw.usage().contains(wgpu::BufferUsages::INDIRECT)
+                            && offset.is_multiple_of(4)
+                            && raw.size().saturating_sub(*offset) >= gpu::INDEXED_ARGS_BYTES,
+                        "unsupported or out-of-bounds indexed indirect draw",
+                    )?;
+                    // The CPU can count encoded calls, but only the GPU knows
+                    // how many of those calls are non-empty and their triangle counts.
+                    #[cfg(feature = "profiler")]
+                    {
+                        counts.draw_calls = counts.draw_calls.saturating_add(1);
+                        counts.indirect_draw_calls = counts.indirect_draw_calls.saturating_add(1);
+                    }
+                    pass.draw_indexed_indirect(raw, *offset);
                 }
                 gpu::RenderCommand::DrawIndexed(indices, base_vertex, instances) => {
                     #[cfg(feature = "profiler")]

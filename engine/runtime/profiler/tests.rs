@@ -114,6 +114,7 @@ pub(crate) mod enabled_tests {
             100,
             RenderingFrameCounts {
                 draw_calls: 12,
+                indirect_draw_calls: 0,
                 triangles: 3456,
                 dispatches: 2,
                 render_passes: 4,
@@ -246,6 +247,7 @@ pub(crate) mod enabled_tests {
             1,
             RenderingFrameCounts {
                 draw_calls: 99,
+                indirect_draw_calls: 0,
                 triangles: 999,
                 dispatches: 1,
                 render_passes: 2,
@@ -369,6 +371,7 @@ pub(crate) mod enabled_tests {
             1.5,
             RenderingFrameCounts {
                 draw_calls: 320,
+                indirect_draw_calls: 0,
                 triangles: 1_240_000,
                 dispatches: 3,
                 render_passes: 6,

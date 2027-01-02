@@ -1,0 +1,289 @@
+//! Compute-to-raster conformance for native Falx RHI. All readback is after submission.
+#![cfg(all(windows, feature = "city-gpu"))]
+
+use falx_runtime::{
+    fileloader::{shader::Stage, shader_v2::StageBlobPayload},
+    foundation::tasks::block_on,
+    rhi::{
+        gfx,
+        gpu::{self, Device},
+    },
+    wgpu_backend::WgpuDevice,
+};
+use falx_shader_build::{
+    ProjectSources, ShaderCompileRequestV2, ShaderTarget, compile_single_shader_v2,
+};
+use std::path::Path;
+
+fn module(
+    device: &WgpuDevice,
+    target: ShaderTarget,
+    kind: Stage,
+    code: &str,
+) -> (gpu::ShaderModule, String) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../build/verification/gpu-driven-render-v1");
+    let sources = ProjectSources::from([
+        (
+            "indirect.shader.toml".into(),
+            b"name = \"Indirect\"\nsource = \"indirect.wesl\"".to_vec(),
+        ),
+        ("indirect.wesl".into(), code.as_bytes().to_vec()),
+    ]);
+    let shader = compile_single_shader_v2(
+        &root,
+        &sources,
+        &ShaderCompileRequestV2::default_only("indirect.shader.toml"),
+        target,
+    )
+    .unwrap();
+    let stage = shader.entry.variants[0]
+        .stages
+        .iter()
+        .find(|s| s.kind == kind)
+        .unwrap();
+    // SAFETY: compiled above for the exact device target and binding layout used below.
+    let source = unsafe {
+        match &shader.blobs[stage.blob_index as usize].payload {
+            StageBlobPayload::Dxil(bytes) => gpu::ShaderSource::dxil(bytes),
+            StageBlobPayload::Spirv(words) => gpu::ShaderSource::spirv(words),
+            _ => unreachable!(),
+        }
+    };
+    let module = device
+        .create_shader_module(&gpu::ShaderModuleDesc {
+            label: "indirect",
+            source,
+            entry: &stage.entry,
+            workgroup_size: stage.workgroup_size,
+        })
+        .unwrap();
+    (module, stage.entry.clone())
+}
+
+fn stage(m: &(gpu::ShaderModule, String)) -> gpu::ShaderStage<'_> {
+    gpu::ShaderStage {
+        module: &m.0,
+        entry: &m.1,
+        constants: &[],
+    }
+}
+
+const PRODUCER: &str = r#"
+@shader(domain(compute), hidden)
+@group(0) @binding(0) var<storage, read_write> args: array<u32, 10>;
+@group(0) @binding(1) var<storage, read_write> indices: array<u32, 13>;
+@pass(role(compute_check), name(compute))
+@compute @workgroup_size(1)
+fn compute_main() {
+    let prior = args[6];
+    let ix = array<u32, 6>(0,1,2,2,1,3);
+    for (var i = 0u; i < 6u; i++) {
+        indices[i+1u] = ix[i]+1u;
+        indices[i+7u] = ix[i];
+    }
+    args[0] = 6u;
+    args[1] = select(1u, 0u, prior == 0u);
+    args[2] = 7u; args[3] = 4u; args[4] = 0u;
+    args[5] = 6u;
+    args[6] = select(0u, 2u, prior == 0u);
+    args[7] = 1u; args[8] = 0xffffffffu; args[9] = 0u;
+}
+"#;
+const RASTER: &str = r#"
+@shader(domain(system), hidden)
+struct Output {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) id: u32,
+}
+@vertex
+fn vertex_main(@location(0) i: u32, @builtin(instance_index) id: u32) -> Output {
+    let x = f32(i & 1u) + f32(id) - 1.0;
+    let y = 2.0 * f32(i >> 1u) - 1.0;
+    return Output(vec4f(x, y, 0.5, 1), id);
+}
+@pass(role(primitive), vertex(vertex_main), cull(none))
+@fragment
+fn fragment_main(v: Output) -> @location(0) vec4f {
+    return select(vec4f(1,0,0,1), vec4f(0,1,0,1), v.id == 1u);
+}
+"#;
+
+fn run(device: WgpuDevice, target: ShaderTarget) {
+    use gpu::BufferUsage as U;
+    println!(
+        "adapter={} limits={:?}",
+        device.adapter_name(),
+        device.indirect_limits()
+    );
+    assert!(device.indirect_limits().is_some());
+    let args = device
+        .buffer(40, U::STORAGE | U::INDIRECT | U::COPY_SRC | U::COPY_DST)
+        .unwrap();
+    device.upload_buffer(&args, 0, &[0; 40]).unwrap();
+    // Use actual vertex fetch for baseVertex. Raw DXIL SV_VertexID is not
+    // biased like SPIR-V VertexIndex. Vertex pulling uses baseVertex=0.
+    let vertices = device.buffer(32, U::VERTEX | U::COPY_DST).unwrap();
+    let corners: Vec<_> = [0u32, 1, 2, 3, 0, 1, 2, 3]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    device.upload_buffer(&vertices, 0, &corners).unwrap();
+    let indices = device.buffer(52, U::STORAGE | U::INDEX).unwrap();
+    let layout = device
+        .bind_group_layout(&[0, 1].map(|slot| {
+            gpu::BindingLayoutEntry::new(
+                slot,
+                gpu::ShaderStages::COMPUTE,
+                gpu::BindingKind::Storage { read_only: false },
+            )
+        }))
+        .unwrap();
+    let bindings = device
+        .bind_group(
+            &layout,
+            &[
+                gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::Buffer(&args),
+                },
+                gpu::BindingEntry {
+                    binding: 1,
+                    resource: gpu::Binding::Buffer(&indices),
+                },
+            ],
+        )
+        .unwrap();
+    let cs = module(&device, target, Stage::Compute, PRODUCER);
+    let vs = module(&device, target, Stage::Vertex, RASTER);
+    let fs = module(&device, target, Stage::Fragment, RASTER);
+    let producer = device
+        .compute_pipeline(&gpu::ComputePipelineDesc {
+            label: "make indirect",
+            shader: stage(&cs),
+            layout: &[layout],
+            workgroup_size: [1; 3],
+        })
+        .unwrap();
+    let raster = device
+        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: "indirect coverage",
+            vertex: stage(&vs),
+            fragment: Some(stage(&fs)),
+            layout: &[],
+            vertex_buffers: &[gpu::VertexBufferLayout {
+                stride: 4,
+                step_mode: gpu::VertexStepMode::Vertex,
+                attributes: &[gpu::VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: gpu::VertexFormat::Uint32,
+                }],
+            }],
+            colors: &[gpu::ColorTarget {
+                format: gfx::Format::Rgba8,
+                blend: gfx::Blend::Replace,
+            }],
+            depth: None,
+            topology: gfx::Topology::TriangleList,
+            cull: gfx::CullMode::None,
+            samples: 1,
+        })
+        .unwrap();
+    let output = device
+        .texture(gpu::TextureDesc {
+            size: [32, 8, 1],
+            dimension: gfx::Dimension::D2,
+            format: gfx::Format::Rgba8,
+            usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::COPY_SRC,
+            mip_levels: 1,
+            samples: 1,
+        })
+        .unwrap();
+    let view = device.view(&output).unwrap();
+    let blue = [0, 0, 255, 255];
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    for (frame, colors) in [[blue, blue, red, green], [red, blue, blue, blue]]
+        .into_iter()
+        .enumerate()
+    {
+        let staging = device.buffer(40, U::MAP_READ | U::COPY_DST).unwrap();
+        let mut encoder = gpu::CommandEncoder::new(device.id());
+        {
+            let mut p = encoder.compute_pass("produce");
+            p.set_pipeline(&producer);
+            p.set_bind_group(0, &bindings);
+            p.dispatch([1; 3]);
+        }
+        {
+            let mut p = encoder.render_pass(gpu::RenderPassDesc {
+                label: "consume",
+                colors: &[gpu::ColorAttachment {
+                    view: &view,
+                    resolve: None,
+                    load: gpu::LoadOp::Clear([0., 0., 1., 1.]),
+                    store: gpu::StoreOp::Store,
+                }],
+                depth: None,
+            });
+            p.set_pipeline(&raster);
+            p.set_vertex_buffer(0, &vertices, 0..32);
+            p.set_index_buffer(&indices, 0..52, gpu::IndexFormat::U32);
+            p.set_viewport([0, 0, 16, 8]);
+            p.draw_indexed_indirect(&args, 0).unwrap();
+            p.set_viewport([16, 0, 16, 8]);
+            p.draw_indexed_indirect(&args, 20).unwrap();
+        }
+        encoder.copy_buffer(&args, 0, &staging, 0, 40);
+        let ticket = device.queue().submit(vec![encoder.finish()]).unwrap();
+        let counts = device.last_submission_rendering_counts();
+        assert_eq!(counts.indirect_draw_calls, 2);
+        let data = block_on(device.read_buffer(&staging, 0..40, ticket)).unwrap();
+        let words: Vec<_> = data
+            .chunks_exact(4)
+            .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                6,
+                frame as u32,
+                7,
+                4,
+                0,
+                6,
+                if frame == 0 { 2 } else { 0 },
+                1,
+                u32::MAX,
+                0
+            ]
+        );
+        let pixels = block_on(device.read_rgba(&output)).unwrap();
+        assert_eq!(pixels.len(), 32 * 8 * 4);
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            assert_eq!(pixel, colors[i % 32 / 8], "pixel {i}");
+        }
+        device.check().unwrap();
+        println!("{target:?} frame={frame} args={words:?} checked=256 pixels");
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_compute_indexed_indirect() {
+    run(
+        block_on(WgpuDevice::vulkan_headless()).unwrap(),
+        ShaderTarget::Vulkan,
+    );
+}
+
+#[test]
+#[ignore = "requires DX12 and DXC"]
+fn dx12_compute_indexed_indirect() {
+    // SAFETY: this test has no surface or native window handle.
+    run(
+        block_on(unsafe { WgpuDevice::dx12(None) }).unwrap(),
+        ShaderTarget::Dx12,
+    );
+}

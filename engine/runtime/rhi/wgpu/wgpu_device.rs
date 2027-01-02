@@ -12,6 +12,7 @@ pub struct WgpuDevice {
     device: wgpu::Device,
     enabled_features: wgpu::Features,
     limits: wgpu::Limits,
+    downlevel: wgpu::DownlevelFlags,
     queue: wgpu::Queue,
     surface: Option<Surface>,
     cache: RefCell<gpu_device::Cache>,
@@ -360,6 +361,7 @@ impl WgpuDevice {
         // Snapshot the features and limits actually granted to this device.
         // WebGPU would otherwise cross into JS for each resource and draw.
         let enabled_features = device.features();
+        let downlevel = adapter.get_downlevel_capabilities().flags;
         let limits = device.limits();
         #[cfg(feature = "profiler")]
         let timestamp_query = enabled_features.contains(wgpu::Features::TIMESTAMP_QUERY);
@@ -426,6 +428,7 @@ impl WgpuDevice {
             device,
             enabled_features,
             limits,
+            downlevel,
             queue,
             surface,
             cache: RefCell::default(),

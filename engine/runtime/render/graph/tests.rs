@@ -267,7 +267,8 @@ impl FakeDevice {
                             *flag = true;
                         }
                     }
-                    gpu::RenderCommand::Draw(_, _) | gpu::RenderCommand::DrawIndexed(_, _, _) => {
+                    gpu::RenderCommand::Draw(_, _) | gpu::RenderCommand::DrawIndexed(_, _, _)
+                    | gpu::RenderCommand::DrawIndexedIndirect(..) => {
                         let Some((plabel, expected, vb_modes)) = active_pipe.as_ref() else {
                             return Err(Error(format!("draw without pipeline in pass '{label}'")));
                         };
