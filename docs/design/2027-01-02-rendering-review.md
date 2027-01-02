@@ -1,0 +1,59 @@
+# Falx 渲染特性审计与验收记录
+
+2026-12-29 首轮审计基于 `666477d`。2027-01-02 开工前按 `38862c9` 复核，渲染源码与 `863c37d` 相同。下文保留这两个时间点的差异，便于判断哪些问题仍需复现。派发和验收分开记录。
+
+## 本轮范围
+
+| 方向 | 首批已派发 | 后续按同一模块衔接 |
+| --- | --- | --- |
+| 1 灯光与阴影 | R01、R02、R07 的灯数预算、局部阴影和空图集开销 | R08–R09 级联阴影及距离与过渡，R10 接触阴影，R11 光度单位、色温、IES 和 Cookie，R12 矩形灯投影，R13 多灯管理与分层 |
+| 2 间接光、反射与材质 | GI 技术评审，比较动态反弹、漏光、缓存、兼容性和预算 | 评审后决定 GI 原型。另核对扩展贴图、SSR 出屏过渡、玻璃光程 |
+| 3 天空、大气与雾 | 物理天空、太阳、大气散射与空气透视，保留原天空盒 | 天空环境光、雾与昼夜联动，体积云单独评估 |
+| 4 基础管线与跨端 | R03–R06 平台限制、资产预算、深度能力和镂空材质对照 | 画质分档、实际路径与降级诊断、各端性能基线 |
+| 5 后处理 | TAA 移动高光残影与稳定性 | 运动矢量、FXAA/SMAA、GTAO、曝光与镜头、调色 LUT、Volume，时域升频单独评估 |
+
+本轮优先处理 P0 正确性和 P1 画质。GI 先研究。水体、粒子、GPU Driven、虚拟几何和虚拟纹理不纳入本组交付。天空组负责介质散射和雾，后处理组负责图像重建与颜色输出。反射组维护 SSR，涉及速度和历史颜色的改动由两组联合验收。
+
+## 基线与待验证项
+
+### 灯光与阴影
+
+| 功能 | 开工前已具备 | 现有边界与核查入口 |
+| --- | --- | --- |
+| 方向光 | 单主光，纹素对齐，PCF 和软阴影 | [选灯与投影](../../engine/runtime/render/features/features.rs)使用单个 24 × 24 米正交范围。无方向光时仍有默认直射光。大场景检查阴影覆盖与稳定性 |
+| 点光与聚光 | 点光六面，聚光外锥半角不超过 60° 时一页，更宽为六页。已有缓存、脏页更新和软阴影 | [图集布局](../../engine/runtime/render/features/shadow/shadow.rs)、[采样](../../engine/assets/shaders/include/lighting.wesl)和[局部阴影测试](../../engine/tools/local-shadows.test.mjs)。先检查灯的投影开关和物体的投射、接收开关 |
+| 矩形灯与透明材质 | 矩形灯提供直接光，Opaque 与 Mask 可投影 | 矩形灯没有实时投影。透射表面不作为实体遮挡。见[投影队列](../../engine/runtime/render/view/queue.rs) |
+| 多灯 | 每视图 1 盏方向光和至多 32 盏局部光，16 × 16 分块 | [工程设置](../../engine/tools/resource-build/project.rs)校验 `max_lights` 为 1–32，默认 8。旧[导出入口](../../engine/tools/cli/project_assets.rs)未传递该项。超限选择依赖灯光峰值，须检查画外亮灯挤占近灯的情形 |
+
+按旧版 `grid` 和单采样 D32 计算，阴影尺寸 4096 时，每个独立相机图集即使没有任何投影页也保留 64 MiB。只有 1 盏投影点灯时约 106.66 MiB，4 盏时约 127.98 MiB，32 盏时约 127.88 MiB。容量按宽 × 高 × 4 字节估算，不含驱动开销。点灯数量增加会缩小每面分辨率，不能据此推断绘制成本不变。
+
+### 材质、环境与渲染路径
+
+| 领域 | 已具备 | 限制与复核结论 |
+| --- | --- | --- |
+| 全局光照 | 双态灯图、方向性辐照度体、可动画遮挡盒、IBL | 插值与衰减无法生成移动车灯照墙后的新反弹光。参考[辐照度体](../wiki/engine/irradiance-volumes.md) |
+| 反射与材质 | 局部反射探针、平面捕获、SSR、清漆、布料、植被、各向异性、次表面近似与透射 | 画外运动物体、多层玻璃、扩展贴图仍需专项对照。新主线已分离 [SSR 追踪和降噪](../../engine/assets/shaders/system/post_ssr.wesl)，旧屏幕空间指标须重新测量 |
+| 天空与雾 | [天空盒](../../engine/runtime/render/features/skybox.rs)、太阳与具备阴影页的局部灯雾散射 | 需要独立验证天空辐亮度、空气透视和局部雾的合成，避免重复曝光或重复消光 |
+| 后处理 | TAA、GTAO、曝光、景深、运动模糊、Bloom、调色等 | [Volume 与自定义后处理](../wiki/engine/volume-and-binding.md)已合入。Android 限制转入 [ViewLimits](../../engine/runtime/environment/render_params/view.rs)。编辑器开关不代表已在设备生效 |
+| 几何与性能 | 视锥剔除、LOD/HLOD、计算蒙皮、RenderGraph、Profiler | [连续实例合批](../../engine/runtime/render/scene_draw/draw.rs)已接通。旧审计的逐实例提交判断已过期 |
+| 跨端 | Forward、TiledForward、DeferredPrimary、Deferred | 延迟路径要求可采样深度、至少 5 个颜色附件、40 B/sample 和每阶段 16 个采样纹理槽等。主线[已检查两种深度格式](../../engine/runtime/render/pipeline/pipeline.rs)，应验证功能降级结果 |
+
+## 如何判定交付
+
+| 项目 | 对照方法 | 需要留存的证据 |
+| --- | --- | --- |
+| R01 选灯 | 40 盏局部灯，分别设置 8、16、32，打乱输入顺序、改变闪烁相位，增加远处亮灯 | 编辑器、发布包的生效数及淘汰原因，主光独立，雾与表面灯表一致，旧配置行为 |
+| R02、R07 局部阴影 | 无投影、单点灯、混合多灯，跨过聚光 60° 边界，遮挡物移动与消失 | 六面接缝、旧轮廓清除、缓存与强制重建对照，尺寸、重绘页数与帧耗 |
+| R03、R04 平台 | 空预算与显式覆盖分别启动，比较项目设置和最终效果，记录业务视图实际路径 | 资产驻留预算和整帧显存分列。WebGPU、Windows DX12、Windows Vulkan、Android Vulkan 分列。导出成功不能代替设备画面 |
+| R05、R06 一致性 | Alpha 0.6、裁剪阈值 0.5 的 Mask 表面切换灯图，对比四条光照路径。分别限制 D24S8 与 D32F 可采样能力 | 留存与裁剪像素差分，降级后的通道和原因。未复现时保留测试与证据 |
+| 天空 | 固定相机、曝光与地平线，比较正午、低太阳高度和日落后，改变观察高度及雾密度 | 旧天空回退、散射与透射趋势、LUT 更新、天空和远景衔接、编译目标及实测开销 |
+| TAA | 固定高光运动、切镜和遮挡序列，比较响应开关，保留静止玻璃和轮辐 | 合成测试与场景回放分列。[雨后巷口评审](2026-12-28-rendering-review.md)的 59 个上沿窗口残留 P95 ≤ 5% 仅用于该场景 |
+| GI 研究 | 比较 Lumen、DDGI、SSGI、RSM 和既有烘焙组合 | 来源、预算假设、失效与回退、避免重复计光、可证伪的原型和分平台建议 |
+
+固定机位、分辨率、动画步长、预热和采样长度。性能记录 CPU/GPU P50 与 P95，切灯重绘帧单列。缺少设备或时间戳时明确标注。样例只按本机可用性选取，长期测试优先使用自包含输入。
+
+## 对标资料
+
+- [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
+- [UE Sky Atmosphere](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine)与[参数说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-properties-in-unreal-engine)用于评审散射、吸收和空气透视。
+- [UE Lumen 技术细节](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)与[移动端渲染功能表](https://dev.epicgames.com/documentation/unreal-engine/rendering-features-reference)用于划分设备能力和回退策略。
