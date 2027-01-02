@@ -716,6 +716,12 @@ impl FrameRendererLists {
                 };
                 let receiver_idx = if primary_fwd { r.planar_index } else { None };
                 let mut surface_flags = pack_object_flags(false, false, false, receiver_idx);
+                // Bit 3 is full coverage in passes.wesl, also used by glass.
+                // Clip on the original alpha, then light surviving pixels as
+                // opaque. Keep the same storage key across depth and color.
+                if r.alpha_mode == AlphaMode::Mask {
+                    surface_flags |= 1 << 3;
+                }
                 let mut planar_view = receiver_idx
                     .filter(|_| matches!(filter.pass_tag, PassTag::Forward | PassTag::ExtraPass(_)))
                     .and_then(|i| view.planar_color_handles.get(i as usize))

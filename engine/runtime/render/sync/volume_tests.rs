@@ -4,7 +4,10 @@ use crate::{
     binding::{BindingDeclaration, BindingRule, TargetKey, VolumeBinding},
     environment::{
         EnvironmentSettings,
-        render_params::{self, GLOBAL_RENDER_PARAMS, POST_DOF, POST_EXPOSURE, POST_FOG, PostProcessSlots},
+        render_params::{
+            self, GLOBAL_RENDER_PARAMS, POST_COLOR_GRADING, POST_DOF, POST_EXPOSURE, POST_FOG,
+            PostProcessSlots, ViewLimits, ViewPostProcess,
+        },
     },
     fileloader::{
         cooked::{CookedAsset, LightKind, SceneAsset},
@@ -14,7 +17,7 @@ use crate::{
     },
     foundation::ViewId,
     render::{
-        PostProcessSettings, RenderQualitySettings,
+        ExposureMode, PostProcessSettings, RenderQualitySettings,
         features::{collect_lights, pack_user_globals},
     },
     scene::{
@@ -120,7 +123,15 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         &mut app,
         dry,
         vec![
-            post_group(POST_FOG, &[("fog", Value::Bool(true))]),
+            post_group(
+                POST_FOG,
+                &[
+                    ("fog", Value::Bool(true)),
+                    ("sky_atmosphere", Value::Bool(true)),
+                    ("sky_rayleigh", Value::Float(1.5)),
+                ],
+            ),
+            post_group(POST_COLOR_GRADING, &[("filmic", Value::Bool(true))]),
             post_group(
                 POST_EXPOSURE,
                 &[
@@ -167,9 +178,38 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
     assert_eq!(initial.len(), 3);
     let keys = initial.iter().map(|p| p.view_key).collect::<Vec<_>>();
     assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 3);
-    if cfg!(target_os = "android") {
-        assert!(initial.iter().all(|p| !p.post_process.enabled()));
-        return;
+    let android = cfg!(target_os = "android");
+    // Sample the published camera again with explicit limits on every host.
+    // The mobile view must not overwrite the sky switch in the source snapshot.
+    let world = &app.worlds[&MAIN];
+    let sample = |android| {
+        world
+            .volume_post_process(world.views[0].id, main, ViewLimits { android, ..Default::default() })
+            .unwrap()
+            .unwrap()
+    };
+    let mobile = sample(true);
+    let expected_mobile = PostProcessSettings {
+        exposure_mode: ExposureMode::Manual,
+        exposure_ev: 1.,
+        filmic: true,
+        sky_rayleigh: 1.5,
+        focus_distance: 6.,
+        ..Default::default()
+    };
+    assert_eq!(mobile.settings, expected_mobile);
+    assert!(mobile.adjustments.iter().any(|a| {
+        a.reason == "Android compatibility mode" && a.fields.contains(&"sky_atmosphere")
+    }));
+    let desktop = sample(false).settings;
+    assert!(desktop.sky_atmosphere && desktop.fog && desktop.dof && desktop.taa && desktop.ao);
+    assert_eq!(desktop.sky_rayleigh, 1.5);
+    for p in &initial {
+        assert!(p.post_process.enabled() && p.post_process.filmic);
+        assert_eq!(p.post_process.sky_atmosphere, !android);
+        if android {
+            assert_eq!(p.post_process, expected_mobile);
+        }
     }
     assert!(initial.iter().all(|p| p.post_process.focus_distance == 6.));
     let world = app.worlds.get_mut(&MAIN).unwrap();
@@ -203,7 +243,7 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         assert_eq!(p.post_process.focus_distance, if i == 0 { 2. } else { 9. });
         assert_eq!(
             p.post_process.fog_density,
-            if i == 1 {
+            if android || i == 1 {
                 PostProcessSettings::default().fog_density
             } else {
                 0.002
@@ -219,10 +259,12 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
     let released = app.frame(1.).unwrap().pbr_passes;
     assert_eq!(released[0].view_key, keys[0]);
     assert_eq!(released[0].post_process.focus_distance, 12.);
-    assert!(released[0].post_process.dof && released[1].post_process.taa);
+    assert_eq!(released[0].post_process.dof, !android);
+    assert_eq!(released[1].post_process.taa, !android);
     assert_eq!(released[2].orthographic_height, Some(4.));
     let ortho = released[2].post_process;
-    assert!(ortho.ao && !ortho.dof && !ortho.taa && !ortho.fog);
+    assert_eq!(ortho.ao, !android);
+    assert!(!ortho.dof && !ortho.taa && !ortho.fog);
     app.set_post_process(MAIN, quality, true).unwrap();
     assert!(
         app.frame(0.)
@@ -258,10 +300,22 @@ fn volume_post_projection_cut_is_local_and_quality_settings_stay_live() {
     let after = app.frame(0.).unwrap().pbr_passes;
     assert_ne!(after[0].view_key, before[0].view_key);
     assert_eq!(after[1].view_key, before[1].view_key);
+    let expected_mobile = PostProcessSettings {
+        history_weight: 0.75,
+        ao_full_res: true,
+        ..Default::default()
+    };
+    for orthographic in [false, true] {
+        let limits = ViewLimits { android: true, orthographic, ..Default::default() };
+        assert_eq!(
+            ViewPostProcess::limited(quality.to_post_process(), limits).settings,
+            expected_mobile
+        );
+    }
     assert_eq!(
         after[1].post_process,
         if cfg!(target_os = "android") {
-            PostProcessSettings::default()
+            expected_mobile
         } else {
             quality.to_post_process()
         }

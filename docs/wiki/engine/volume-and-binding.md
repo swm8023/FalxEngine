@@ -17,8 +17,8 @@
 渲染后处理与全局着色器环境参数按职责分为四层，互不重叠且边界清晰：
 
 - **项目画质与管线开关（8 项，[`RenderQualitySettings`](../../../engine/runtime/render/post_process.rs)）**：保存在 `settings/render.toml` 的 `[post_process]` 并由编辑器「项目设置 → 渲染」维护，包含 `taa`、`history_weight`、`taa_reactivity`、`ao`、`ao_full_res`、`ssr`、`ssr_full_res`（独立 `SsrFeature` 全分辨率开关，默认半分辨率）、`motion_blur`。反序列化默认宽容忽略旧版大气/色调键。
-- **8 个独立原生后处理 Volume 组（65 项，[`render_params/post_process.rs`](../../../engine/runtime/environment/render_params/post_process.rs)）**：保持硬编码快路径，所有视觉与艺术参数均在 Volume Profile 中按需启用，未覆盖字段直接回退至各自 `Definition` 默认值（不再做 `world.post_process` 全局基线桥接）：
-  - `fog`（`engine.post_fog`，10 字段）：体积雾、光束、浮尘与室外雾。
+- [8 个原生后处理 Volume 组](../../../engine/runtime/environment/render_params/post_process.rs)共 74 项，可在 Volume Profile 中按需启用。未覆盖字段使用各自的 `Definition` 默认值。
+  - `fog`（`engine.post_fog`，19 字段）包含雾、光束、浮尘、室外雾及[物理天空与空气透视](architecture.md#物理天空与空气透视)。旧 Profile 未填写天空开关时沿用天空盒。
   - `exposure`（`engine.post_exposure`，13 字段）：曝光模式、自动/手动曝光与局部曝光。
   - `color_grading`（`engine.post_color_grading`，10 字段）：胶片色调映射、白平衡与全局调色。
   - `bloom`（`engine.post_bloom`，5 字段）：泛光开关与阈值/半径参数。

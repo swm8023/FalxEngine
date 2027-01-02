@@ -96,15 +96,24 @@ fn volume_post_depth_fallback_precedes_warmup_and_keeps_adaptation() {
         pbr_passes: vec![pass],
         ui_passes: vec![],
     };
-    for missing in [None, Some(DEPTH), Some(SHADOW_DEPTH), None] {
+    // Simulate the two mismatches independently, then recover on the same device.
+    for missing in [
+        None,
+        Some(gfx::Format::Depth24PlusStencil8),
+        Some(gfx::Format::Depth32Float),
+        None,
+    ] {
         device.no_sampled_format = missing;
         assert!(
             renderer
                 .draw(&mut device, PbrShaders::web(&lib), &frame)
                 .unwrap()
         );
+        assert_eq!(renderer.post_warning().is_some(), missing.is_some(), "{missing:?}");
         let g = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        assert!(g.passes.iter().any(|p| p.name == "ExposureAdapt"));
         for name in [
+            "PrePassVelocity",
             "TemporalAA",
             "PostAO",
             "FogScatter",
@@ -114,7 +123,7 @@ fn volume_post_depth_fallback_precedes_warmup_and_keeps_adaptation() {
             assert_eq!(
                 g.passes.iter().any(|p| p.name == name),
                 missing.is_none(),
-                "{name}"
+                "{name} with sampled {missing:?} unavailable"
             );
         }
         assert_eq!(
@@ -124,6 +133,59 @@ fn volume_post_depth_fallback_precedes_warmup_and_keeps_adaptation() {
         assert!(!samples(&g, "TemporalAA", "OldTaaHistory"));
         assert_eq!(frame.pbr_passes[0].post_process, settings);
         frame.number += 1;
+    }
+}
+
+#[test]
+fn android_view_keeps_color_passes_without_depth_or_history() {
+    let mut pass = make_test_pass(1, 10, false, false);
+    let settings = PostProcessSettings {
+        taa: true,
+        ssr: true,
+        ao: true,
+        fog: true,
+        motion_blur: true,
+        dof: true,
+        bloom: true,
+        flare: true,
+        exposure_mode: ExposureMode::Auto,
+        exposure_ev: 1.,
+        local_exposure: true,
+        filmic: true,
+        grading: true,
+        vignette: true,
+        ..Default::default()
+    };
+    let view = ViewPostProcess::limited(
+        settings,
+        ViewLimits {
+            android: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(view.settings.exposure_mode, ExposureMode::Manual);
+    assert!(view.adjustments.iter().any(|a| a.fields.contains(&"exposure_mode")));
+    pass.post_process = view.settings;
+    assert_eq!(pass.post_process.exposure_gain(1.5), 3.);
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_lighting_path(LightingPath::Forward);
+    renderer.set_rg_capture_mode(RgCaptureMode::CaptureNextFrame);
+    let frame = Frame {
+        pbr_passes: vec![pass],
+        ..Default::default()
+    };
+    assert!(renderer.draw(&mut device, PbrShaders::web(&stack_library()), &frame).unwrap());
+    let graph = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let active = |name: &str| {
+        graph.passes.iter().any(|p| p.exec_order.is_some() && p.name == name)
+    };
+    assert!(active("ColorGrading") && active("PostFinal"));
+    for name in [
+        "PrePassDepth", "PrePassVelocity", "PostAO", "FogScatter", "TemporalAA",
+        "ExposureHistogram", "DofLens", "MotionBlur", "BloomBright", "LocalExposureMoments",
+    ] {
+        assert!(!active(name), "unexpected Android post pass {name}");
     }
 }
 

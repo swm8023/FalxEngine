@@ -8,6 +8,7 @@ pub mod planar;
 pub mod post;
 #[path = "shadow/shadow.rs"]
 pub mod shadow;
+pub(crate) mod sky_atmosphere;
 pub mod skybox;
 pub mod tiles;
 pub mod tonemap;

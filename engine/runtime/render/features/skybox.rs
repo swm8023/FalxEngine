@@ -18,6 +18,10 @@ impl RenderFeature for SkyboxFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
+        if let Some(plan) = view.prepared.post.as_ref().and_then(|p| p.sky) {
+            // Produce linear HDR before the exterior haze, glass snapshot and local fog.
+            plan.draw(graph, view)?;
+        }
         let sky = view
             .prepared
             .view_pass_data

@@ -62,6 +62,20 @@
 - TAA 高光消退修正通过[单点](../../engine/tools/temporal-response.test.mjs)与[扫光](../../engine/tools/temporal-sweep.test.mjs) WebGPU 回归，共 14 项。主管用 `36e1274` 的着色器和新版分别开启高光响应，对照 12 组合成输入，每组 24 帧。上沿 59 窗最差 P95 从 6.159% 降至 4.887%，消退段 390 窗从 4.780% 降至 3.908%。零响应、切镜、遮挡恢复与静止细节断言通过。
 - 负责人另用评片版运行器和兼容副本在 RTX 5070、Vulkan、1600 × 900 重放《雨后巷口》。独立选取的上沿 39 窗 P95 从 3.337% 降至 2.415%，消退段 331 窗从 3.337% 降至 3.249%。扩展水面 1,095 窗仍为 5.732%，后轮和玻璃边缘波动 P95 分别增加 0.138% 和 0.061%。未找到评片原始坐标，合成与独立取样均无法证明原 59 窗达标。DX12 尚缺同场景定量回放。
 
+### 天空与跨端联合验收
+
+2027-01-02，主管在同一工作树执行 `cargo test --release --locked -p falx-runtime --lib`，796 项通过、3 项忽略。前次失败的两处已补齐完整名称集合和默认值检查，分别覆盖 82 个设置（74 个 Volume 参数和 8 个画质开关）与 30 个着色器角色。另运行 `falx-shader-build` 的 `city-gpu` 测试，`dual_state_lightmap`、`render_platform`、`sky_atmosphere` 和 `system_contracts` 合计 16 项通过，包含需要显式启用的 GPU 和旧库用例。
+
+| 检查 | 实测与边界 |
+| --- | --- |
+| [物理天空](../../engine/runtime/render/features/sky_atmosphere.rs) | 主方向光的角半径由 `atan(source_radius)` 还原。Intel Graphics，161 × 91，Vulkan 和 DX12 均测得 0.53° 日盘宽 13 像素、15° 宽 39 像素。相机曝光翻倍与 +1 EV 一致。缺失空气透视入口与移除整个天空着色器时，[全帧回退](../../engine/tools/shader-build/tests/sky_atmosphere.rs)相对各自参照最大差值均为 0 |
+| [WebGPU 天空](../../engine/tools/sky-atmosphere-webgpu.test.mjs) | Intel Xe-LPG 硬件适配器，生产着色器配合成深度，三张查找表与空气透视均有实测。日间天空上部和地平线与原生对应采样点相差至多 1/255，日盘宽度一致。未覆盖完整 Web 场景 |
+| R03、R04 | [Android 视图限制](../../engine/runtime/environment/render_params/view.rs)保留手动曝光和颜色处理，关闭物理天空及高开销效果，保留项目原值。[驻留预算](../../engine/runtime/residency/budget.rs)按运行目标取默认值，显式配置优先。已验证目标选择、模拟视图及 Android 着色器编译，未运行 Android 实包 |
+| R05、R06 | [WebGPU 深度读回](../../engine/tools/render-depth.test.mjs)分别为 0.25 和 0.75。运行时覆盖 D24S8、D32F 分别不可采样及恢复。Vulkan 和 DX12 [四种光照路径](../../engine/tools/shader-build/tests/dual_state_lightmap.rs)的 Mask 裁剪阈值为 0.5 时，Alpha 0.5、0.6 和 1.0 留存像素一致。切换灯图，裁剪区最大差值为 0，留存区为 173 |
+| [旧库契约](../../engine/tools/shader-build/tests/render_platform.rs) | Web、DX12、Vulkan、Android 的四份 v7 旧库均通过校验，故意改变字段偏移后直接校验能拒绝。仅改变偏移时，四份库均未触发已缓存索引失效，热重载问题单列修复 |
+
+本次接收物理天空主视图与跨端基础功能。Android 真机、旧工程编辑器截图、完整场景性能、平面捕获中的大气与动态天空环境光尚未验收。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

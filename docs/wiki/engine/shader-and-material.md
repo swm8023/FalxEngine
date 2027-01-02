@@ -46,6 +46,8 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 ## 系统、计算与后处理 Shader 统一封装与双向契约
 
+[契约检查](../../../engine/runtime/render/graph/params.rs)逐变体验证深度程序的视图与对象缓冲。表面着色器合成的深度、阴影与速度程序可能与系统程序共用角色名。其额外的组 0 绑定须符合引擎预定布局，组 1 按当前材质布局验证。旧库中刚性深度程序的 `user_globals` 也需通过布局检查。系统程序仍使用自己的绑定声明。
+
 引擎层非 Surface Pass 全部收敛至统一接口，消除各模块手工打包字节、私有 `ComputePipeline` 缓存与静默查表回退：
 
 - **统一 `PipelineCache` 与严格 O(1) `ShaderIndex` 查表**（[pipeline_cache.rs](../../../engine/runtime/render/shader/pipeline_cache.rs)、[index.rs](../../../engine/runtime/render/shader/index.rs)）：`PipelineCache` 通过支持多 Group（`0..N`）的 `ComputePipelineEntry` / `ComputePipelineKey` 统一托管全部 `ComputePipeline`（`skinning`、`build_light_tiles`）与图形管线；`ShaderIndex` 以内容哈希 `signature()` 替代裸指针标识，统一提供严格 `fullscreen_key` / `system_key` / `compute_key` 以及按 `AssetUid` 路由自定义 `PostProcess`（`eval_post`）变体（未知 `role`、未声明 Keyword 或类型不匹配直接返回 `Err`，绝不静默回退）。
@@ -119,6 +121,8 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 透射量描述光穿过表面的比例，Alpha 描述覆盖率。透射生效时，Opaque 像素及通过裁剪的 Mask 像素按完全覆盖处理，Blend 保留 Alpha。三者均进入透明队列，与其他透明物一起按深度排序，不写深度和 GBuffer，也不投实心阴影。透射量回到零时恢复原有队列分类。主视图与镜中玻璃的背景来源见[透射快照与镜中玻璃](architecture.md#透射快照与镜中玻璃)。
 
 ### 光照图与实时直射的权重
+
+Mask 表面按原始 Alpha 执行裁剪。保留下来的非透射像素在[前向光照](../../../engine/assets/shaders/include/passes.wesl)中按完全覆盖处理，因此与延迟路径一样可接收光照图。[四路径回归](../../../engine/tools/shader-build/tests/dual_state_lightmap.rs)覆盖低于、等于和高于裁剪阈值的像素。
 
 [网格组件](../../../engine/runtime/scene/components/core.rs)的 `lightmap` 按 UV1 取样。`uv_transform` 的前两项是缩放，后两项是偏移。`scale` 解码辐照度，填写正值。指定 `baked_model` 后，[运行时](../../../engine/runtime/render/view/setup.rs)核对烘焙时的世界变换。离开烘焙姿态或贴图尚未就绪时，回退到[辐照度网格与环境光](irradiance-volumes.md#选择每种光照的来源)。
 

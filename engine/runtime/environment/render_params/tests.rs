@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use serde_json::{Value as Json, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const PERSPECTIVE: ViewLimits = ViewLimits {
     android: false,
@@ -89,7 +89,7 @@ fn snapshots_from<'a>(map: &'a HashMap<&'static str, Snapshot>) -> PostProcessSn
 }
 
 #[test]
-fn post_process_definitions_cover_all_65_volume_fields_and_8_quality_fields() {
+fn post_process_definitions_cover_all_74_volume_fields_and_8_quality_fields() {
     let table = table(&[]);
     let Json::Object(mut defaults) = json!(PostProcessSettings::default()) else {
         unreachable!()
@@ -97,31 +97,58 @@ fn post_process_definitions_cover_all_65_volume_fields_and_8_quality_fields() {
     let Json::Object(quality_defaults) = json!(RenderQualitySettings::default()) else {
         unreachable!()
     };
-    assert_eq!(defaults.len(), 73);
+    assert_eq!(defaults.len(), 82);
     assert_eq!(quality_defaults.len(), 8);
-    assert_eq!(PostProcessSlots::ALL_KEYS.len(), 73);
+    assert_eq!(PostProcessSlots::ALL_KEYS.len(), 82);
+    assert_eq!(
+        PostProcessSlots::ALL_KEYS.iter().copied().collect::<BTreeSet<_>>(),
+        defaults.keys().map(String::as_str).collect()
+    );
+    assert_eq!(
+        quality_defaults.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "taa", "history_weight", "taa_reactivity", "ao", "ao_full_res",
+            "ssr", "ssr_full_res", "motion_blur",
+        ])
+    );
 
     for (key, value) in &quality_defaults {
         assert_eq!(defaults.remove(key).as_ref(), Some(value), "quality {key}");
     }
-    assert_eq!(defaults.len(), 65);
+    assert_eq!(defaults.len(), 74);
 
-    let expected_counts = [
-        (POST_FOG, "engine.post_fog", 10usize),
-        (POST_EXPOSURE, "engine.post_exposure", 13),
-        (POST_COLOR_GRADING, "engine.post_color_grading", 10),
-        (POST_BLOOM, "engine.post_bloom", 5),
-        (POST_DOF, "engine.post_dof", 5),
-        (POST_LENS, "engine.post_lens", 18),
-        (POST_AO, "engine.post_ao", 2),
-        (POST_SSR, "engine.post_ssr", 2),
+    // Keep the serialized names independent of the slot declarations. A key
+    // moved between groups would break existing profiles even at equal counts.
+    let groups = [
+        ("fog", 19, "fog fog_density fog_color fog_anisotropy fog_sun fog_local fog_distance
+            dust_intensity exterior_density exterior_color sky_atmosphere sky_sea_level
+            sky_rayleigh sky_mie sky_mie_g sky_ozone sky_ground_albedo sky_multiple_scattering
+            sky_aerial_perspective"),
+        ("exposure", 13, "exposure_mode exposure_ev low_percent high_percent min_ev max_ev
+            speed_up speed_down local_exposure highlight_contrast shadow_contrast local_detail
+            local_radius"),
+        ("color_grading", 10, "filmic white_balance temperature tint grading saturation
+            contrast gamma gain offset"),
+        ("bloom", 5, "bloom bloom_intensity bloom_threshold bloom_knee bloom_radius"),
+        ("dof", 5, "dof focal_length focus_distance aperture max_blur"),
+        ("lens", 18, "shutter max_trail flare flare_threshold flare_intensity flare_size
+            flare_tint vignette vignette_strength chromatic chromatic_strength chromatic_start
+            grain grain_strength grain_size sharpen sharpen_strength sharpen_limit"),
+        ("ao", 2, "ao_strength ao_radius"),
+        ("ssr", 2, "ssr_strength ssr_distance"),
     ];
+    assert_eq!(POST_GROUPS, groups.map(|(name, _, _)| name));
     let mut total_volume_fields = 0usize;
-    for (group_name, type_key, count) in expected_counts {
+    for (group_name, count, keys) in groups {
         assert!(is_post_process_group(group_name));
         let def = table.group_definition(group_name).unwrap();
-        assert_eq!(def.key, TypeKey::Native(type_key.into()));
+        assert_eq!(def.key, TypeKey::Native(format!("engine.post_{group_name}")));
         assert_eq!(def.fields.len(), count, "{group_name}");
+        assert_eq!(
+            def.fields.iter().map(|f| f.key.as_str()).collect::<BTreeSet<_>>(),
+            keys.split_ascii_whitespace().collect(),
+            "{group_name}"
+        );
         total_volume_fields += def.fields.len();
         for field in &def.fields {
             let key = &field.key;
@@ -140,7 +167,7 @@ fn post_process_definitions_cover_all_65_volume_fields_and_8_quality_fields() {
             assert!(!field.semantic.is_empty(), "{key}");
         }
     }
-    assert_eq!(total_volume_fields, 65);
+    assert_eq!(total_volume_fields, 74);
     assert!(defaults.is_empty(), "unassigned fields: {defaults:?}");
     assert!(!is_post_process_group(GLOBAL_RENDER_PARAMS));
     assert!(!is_post_process_group("Light"));
@@ -255,7 +282,7 @@ fn post_process_all_fields_round_trip_through_quality_and_modular_profiles() {
     }
     let settings: PostProcessSettings = serde_json::from_value(custom.clone()).unwrap();
     settings.validate().unwrap();
-    // RenderQualitySettings tolerantly ignores the 65 non-quality keys when deserializing!
+    // The 74 Volume fields do not belong to RenderQualitySettings.
     let quality: RenderQualitySettings = serde_json::from_value(custom.clone()).unwrap();
     quality.validate().unwrap();
 
@@ -477,8 +504,11 @@ fn post_process_limits_and_quality_toggles_gate_final_view_after_overrides() {
     };
     let mut overrides = compiled.overrides();
     overrides.set("shot", 2, 1., post.bloom.bloom, true).unwrap();
+    overrides.set("shot", 2, 1., post.lens.vignette, true).unwrap();
     overrides.set("shot", 2, 1., post.dof.dof, true).unwrap();
     overrides.set("shot", 2, 1., post.fog.fog, true).unwrap();
+    overrides.set("shot", 2, 1., post.fog.sky_atmosphere, true).unwrap();
+    overrides.set("shot", 2, 1., post.fog.sky_mie, 2.5).unwrap();
     overrides
         .set("shot", 2, 1., post.fog.dust_intensity, 1.)
         .unwrap();
@@ -506,20 +536,35 @@ fn post_process_limits_and_quality_toggles_gate_final_view_after_overrides() {
         post.extract(q, snapshots_from(&snaps), limits).unwrap()
     };
 
-    for limits in [
-        ViewLimits {
-            android: true,
-            ..normal
-        },
-        ViewLimits {
-            bypass: true,
-            ..normal
-        },
-    ] {
-        let out = view(&quality, limits);
+    for android in [false, true] {
+        let out = view(&quality, ViewLimits { android, bypass: true, ..normal });
         assert_eq!(out.settings, PostProcessSettings::default());
+        assert_eq!(out.adjustments[0].reason, "Post-processing bypassed");
         assert!(out.adjustments[0].fields.contains(&"bloom"));
+        assert!(out.adjustments[0].fields.contains(&"sky_atmosphere"));
     }
+    let mobile = view(&quality, ViewLimits { android: true, ..normal });
+    let s = mobile.settings;
+    assert!(s.vignette);
+    assert!(!s.sky_atmosphere);
+    assert_eq!(s.sky_mie, 2.5);
+    assert!(!s.taa && !s.ssr && !s.ao && !s.fog && !s.motion_blur && !s.dof && !s.bloom);
+    assert_eq!(mobile.adjustments[0].reason, "Android compatibility mode");
+    assert!(mobile.adjustments[0].fields.contains(&"fog"));
+    assert!(mobile.adjustments[0].fields.contains(&"sky_atmosphere"));
+    assert!(!mobile.adjustments[0].fields.contains(&"sky_mie"));
+    assert!(!mobile.adjustments[0].fields.contains(&"vignette"));
+    let mobile_ortho = view(&quality, ViewLimits {
+        android: true,
+        orthographic: true,
+        sampled_depth: false,
+        ..normal
+    });
+    assert!(mobile_ortho.settings.vignette && !mobile_ortho.settings.sky_atmosphere);
+    assert_eq!(mobile_ortho.settings.dust_intensity, 0.);
+    assert_eq!(mobile_ortho.settings.exterior_density, 0.);
+    assert!(mobile_ortho.adjustments.iter().any(|a| a.reason == "Orthographic projection"));
+    assert!(mobile_ortho.adjustments.iter().any(|a| a.reason == "Sampled depth unavailable"));
     let ortho = view(
         &quality,
         ViewLimits {
@@ -555,6 +600,9 @@ fn post_process_limits_and_quality_toggles_gate_final_view_after_overrides() {
     );
     let full = view(&quality, normal).settings;
     assert!(full.taa && full.ssr && full.dof && full.fog && full.motion_blur && full.ao);
+    assert!(full.sky_atmosphere);
+    assert_eq!(full.sky_mie, 2.5);
+    assert!(snaps[POST_FOG].read(post.fog.sky_atmosphere).unwrap());
     assert_eq!((full.ao_strength, full.ssr_strength, full.shutter), (0.9, 0.8, 1.2));
 
     // Turning off master quality switches keeps ao/ssr/motion_blur disabled even with Volume overrides.
@@ -574,6 +622,17 @@ fn post_process_empty_project_uses_module_defaults_and_rejects_stale_samples() {
     let w = weather();
     let mut eval = Evaluator::new(&compiled, &mut cache, 0., &w).unwrap();
     let snaps = eval_all_post(&mut eval, &compiled, &[]);
+    let sky_defaults = [
+        ("sky_atmosphere", Value::Bool(false)),
+        ("sky_sea_level", Value::Float(0.)),
+        ("sky_rayleigh", Value::Float(1.)),
+        ("sky_mie", Value::Float(1.)),
+        ("sky_mie_g", Value::Float(0.8)),
+        ("sky_ozone", Value::Float(1.)),
+        ("sky_ground_albedo", Value::Float(0.3)),
+        ("sky_multiple_scattering", Value::Float(1.)),
+        ("sky_aerial_perspective", Value::Float(1.)),
+    ];
     for quality in [
         RenderQualitySettings::default(),
         RenderQualitySettings {
@@ -589,6 +648,11 @@ fn post_process_empty_project_uses_module_defaults_and_rejects_stale_samples() {
             .extract(&world.post_process, snapshots_from(&snaps), PERSPECTIVE)
             .unwrap();
         assert_eq!(view.settings, quality.to_post_process());
+        for (key, expected) in &sky_defaults {
+            let slot = compiled.slot::<Value>(POST_FOG, key).unwrap();
+            assert_eq!(&snaps[POST_FOG].read(slot).unwrap(), expected, "{key}");
+            assert_eq!(PostProcessSlots::field_value(&view.settings, key).as_ref(), Some(expected), "{key}");
+        }
         assert!(snaps[POST_EXPOSURE].trace(post.exposure.exposure_mode).is_none());
         assert!(globals.extract(&world.global_params, &snaps[POST_FOG]).is_err());
         let replacement = PostProcessSlots::new(&table(&[])).unwrap();

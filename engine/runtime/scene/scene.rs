@@ -303,6 +303,10 @@ impl World {
         ecs.insert_resource(streaming::level::MountedFiles::default());
         let instance_id = WorldInstanceId::next();
         crate::volume::init(&mut ecs, instance_id);
+        #[cfg(target_os = "android")]
+        log::info!(
+            "Android Vulkan compatibility mode keeps color and final effects available. Auto exposure uses manual EV. Sky Atmosphere, TAA, SSR, AO, fog, DOF, motion blur, bloom, flare and local exposure are disabled for the view. Source settings are preserved."
+        );
         {
             let mut volumes = ecs.resource_mut::<crate::volume::Volumes>();
             components::volume_bindings::register_builtin_targets(volumes.targets_mut());
@@ -1177,11 +1181,6 @@ impl World {
         let mut world = Self::new(id);
         world.post_process = scene.post_process;
         world.init_source_streaming(scene);
-        if cfg!(target_os = "android") && world.post_process.enabled() {
-            log::info!(
-                "Post-processing bypassed on Android Vulkan: compatibility mode. Project settings retained."
-            );
-        }
         let (_, mut cameras, main_camera) = world.spawn_source_records(
             FilePlacement {
                 id: CellId::PERSISTENT,

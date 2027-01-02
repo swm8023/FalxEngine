@@ -149,15 +149,49 @@ fn camera_cut_and_subpixel_sampling() {
 
 #[test]
 fn post_contracts_cover_all_modular_roles_uniquely() {
-    assert_eq!(POST_CONTRACTS.len(), 25);
-    let unique: HashSet<&str> = POST_CONTRACTS.iter().map(|c| c.role).collect();
-    assert_eq!(unique.len(), POST_CONTRACTS.len());
-    assert!(unique.contains("post_local_scatter") && unique.contains("post_fog_local"));
-    assert!(
-        unique.contains("post_ssr_trace")
-            && unique.contains("post_ssr_denoise")
-            && unique.contains("post_debug_velocity")
-    );
+    // A count alone cannot catch one role being replaced by another.
+    let expected: [&str; 30] = [
+        "sky_transmittance",
+        "sky_multiscatter",
+        "sky_view",
+        "sky_background",
+        "sky_aerial",
+        "post_ao",
+        "post_denoise",
+        "post_ssr_trace",
+        "post_ssr_denoise",
+        "post_debug_velocity",
+        "post_exterior",
+        "post_scatter",
+        "post_fog",
+        "post_local_scatter",
+        "post_fog_local",
+        "post_dust",
+        "post_taa",
+        "post_histogram",
+        "post_adapt",
+        "post_lens",
+        "post_bokeh",
+        "post_dof",
+        "post_motion",
+        "post_bright",
+        "post_down",
+        "post_up",
+        "post_moments",
+        "post_guided",
+        "post_color",
+        "post_final",
+    ];
+    assert_eq!(POST_CONTRACTS.len(), expected.len());
+    let mut roles = HashSet::new();
+    for contract in POST_CONTRACTS {
+        assert!(
+            roles.insert(contract.role),
+            "duplicate role {}",
+            contract.role
+        );
+    }
+    assert_eq!(roles, HashSet::from(expected));
 }
 
 #[test]

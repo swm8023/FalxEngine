@@ -8,6 +8,8 @@ use falx_runtime::{
             CookedPixelFormat, CookedTextureDimension, IblAsset, IrradianceVolume, LightData,
             LightKind, Lightmap, TextureAsset, TextureMip,
         },
+        material_v2::{MaterialBlendMode, ParamValue, ResolvedMaterialV2},
+        shader::VariantValue,
         uid::{AssetUid, builtin_uids},
     },
     foundation::{
@@ -18,9 +20,13 @@ use falx_runtime::{
     render::{
         BakedLightOcclusion, Frame, RenderScene, RenderTarget, TargetKind, extract_world_delta,
         features::planar::prepare_captures,
+        graph::{RgCaptureMode, RgDebugSnapshot},
         pbr::{LightingPath, PbrDrawItem, PbrLight, PbrPass, PbrRenderer, PbrShaders},
     },
-    rhi::gpu::Device,
+    rhi::{
+        gfx::Format,
+        gpu::{Device, TextureUsage},
+    },
     scene::{
         AssetHandle, AssetStore, BakedLightOccluder, MeshRenderer, Parent, PlanarReflection, Pose,
         World, WorldTransform, assets::fallback_cube_mesh, components::MeshRendererSpec,
@@ -139,6 +145,11 @@ fn run(target: ShaderTarget) {
     .map(|path| {
         let mut req = ShaderCompileRequestV2::default_only(path);
         req.platform = Some(platform.into());
+        if path == "engine/surface/lit.shader.toml" {
+            req.variant_sets.push(
+                [("USE_ALPHA_MASK".into(), VariantValue::Bool(true))].into(),
+            );
+        }
         req
     })
     .collect();
@@ -151,6 +162,13 @@ fn run(target: ShaderTarget) {
         ShaderTarget::Vulkan => block_on(WgpuDevice::vulkan_headless()).unwrap(),
         ShaderTarget::Web => unreachable!(),
     };
+    let depth_usage = TextureUsage::SAMPLED | TextureUsage::RENDER_ATTACHMENT;
+    eprintln!(
+        "{target:?} adapter: {}, sampled D24S8={}, D32F={}",
+        device.adapter_name(),
+        device.supports_texture(Format::Depth24PlusStencil8, depth_usage),
+        device.supports_texture(Format::Depth32Float, depth_usage),
+    );
     let mut renderer = PbrRenderer::default();
     let assets = AssetStore::default();
     // Exactly representable midpoint in the decoded domain: (175² + 25²) / 2 = 125².
@@ -212,6 +230,7 @@ fn run(target: ShaderTarget) {
         assets: assets.clone(),
     };
     let mut frame = Frame { pbr_passes: vec![pass], ..Default::default() };
+    masked_lightmap_readback(target, &mut device, shaders, frame.clone(), singles[0]);
     let (grid, quarter_grid, fallback) = (
         environment(&assets, 1.),
         environment(&assets, 0.25),
@@ -364,6 +383,93 @@ fn run(target: ShaderTarget) {
     }
 
     affine_readback(target, &mut device, shaders, &mut renderer, frame, packed);
+}
+
+// With no direct light or IBL a surviving cutout must still receive the bake.
+// Check the actual graph so a silent Forward fallback cannot stand in for Deferred.
+fn masked_lightmap_readback(
+    target: ShaderTarget,
+    device: &mut WgpuDevice,
+    shaders: PbrShaders<'_>,
+    mut frame: Frame,
+    texture: AssetUid,
+) {
+    let mut renderer = PbrRenderer::default();
+    let pass = &mut frame.pbr_passes[0];
+    // A short-range light inside the cube activates LightTiles without
+    // illuminating any visible surface.
+    pass.lights.push(PbrLight {
+        model: Mat4::IDENTITY,
+        data: LightData {
+            kind: LightKind::Point,
+            intensity: 1.,
+            range: 0.1,
+            cast_shadow: false,
+            ..Default::default()
+        },
+    });
+    let bake = Some(Lightmap {
+        texture,
+        uv_transform: [1., 1., 0., 0.],
+        scale: 1.5,
+        dual_state: false,
+        baked_model: None,
+    });
+    let materials = [0.4, 0.5, 0.6, 1.0].map(|alpha| {
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.render_state.blend = MaterialBlendMode::Mask;
+        mat.keywords.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+        mat.params.insert("base_color".into(), ParamValue::Vec4([1., 1., 1., alpha]));
+        mat.params.insert("alpha_cutoff".into(), ParamValue::F32(0.5));
+        mat.recompute_compile_key();
+        pass.assets.upsert_material(
+            AssetUid::deterministic("masked-lightmap", &alpha.to_string()),
+            Arc::new(mat),
+        )
+    });
+    let images = [
+        LightingPath::Forward,
+        LightingPath::TiledForward,
+        LightingPath::DeferredPrimary,
+        LightingPath::Deferred,
+    ].map(|path| {
+        renderer.set_lighting_path(path);
+        renderer.set_rg_capture_mode(RgCaptureMode::CaptureNextFrame);
+        let mut draw = |material, lightmap| {
+            let obj = &mut Arc::make_mut(&mut frame.pbr_passes[0].objects)[0];
+            obj.materials[0] = Some(material);
+            obj.lightmap = lightmap;
+            frame.number += 1;
+            assert!(renderer.draw(device, shaders, &frame).unwrap());
+            block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap()
+        };
+        let images = materials.map(|material| draw(material, bake));
+        let clipped_delta = max_delta(&images[0], &draw(materials[0], None));
+        let kept_delta = max_delta(&images[2], &draw(materials[2], None));
+        let graph = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let active = |name: &str| {
+            graph.passes.iter().any(|p| p.name == name && p.exec_order.is_some())
+        };
+        let deferred = matches!(path, LightingPath::DeferredPrimary | LightingPath::Deferred);
+        assert!(active(if deferred { "GBuffer" } else { "ForwardOpaque" }), "{path:?}");
+        assert_eq!(active("LightTiles"), path != LightingPath::Forward, "{path:?}");
+        let center = (32 * 80 + 40) * 4;
+        eprintln!(
+            "{target:?} {path:?} Mask RGBA for 0.4/0.5/0.6/1.0: {:?}, bake delta clipped={clipped_delta} kept={kept_delta}",
+            images.each_ref().map(|img| &img[center..center + 4])
+        );
+        assert_eq!(clipped_delta, 0, "clipped pixels changed with lightmap");
+        assert!(kept_delta > 50, "missing lightmap at alpha 0.6");
+        images
+    });
+    for [clipped, threshold, kept, solid] in &images {
+        assert!(max_delta(clipped, solid) > 50, "cutout and lit references must differ");
+        assert!(max_delta(kept, solid) <= 1, "alpha 0.6 must receive the full lightmap");
+        assert!(max_delta(threshold, solid) <= 1, "alpha equal to cutoff must survive");
+    }
+    for other in &images[1..] {
+        assert!(max_delta(&images[0][2], &other[2]) <= 2, "lighting path mask mismatch");
+    }
 }
 
 /// Compare the actual scene extraction with full 4x4 reference draws from

@@ -94,25 +94,46 @@ impl ViewPostProcess {
 
     pub fn apply_limits(&mut self, limits: ViewLimits) {
         let s = &mut self.settings;
-        if limits.android || limits.bypass {
+        if limits.bypass {
             *s = PostProcessSettings::default();
             self.adjustments.push(PostProcessAdjustment {
                 fields: PostProcessSlots::ALL_KEYS,
-                reason: if limits.android {
-                    "Android compatibility mode"
-                } else {
-                    "Post-processing bypassed"
-                }
-                .into(),
+                reason: "Post-processing bypassed".into(),
             });
             return;
         }
-        if limits.orthographic || !limits.sampled_depth {
+        if limits.android || limits.orthographic || !limits.sampled_depth {
             s.taa = false;
             s.ssr = false;
             s.fog = false;
             s.dof = false;
             s.motion_blur = false;
+        }
+        if limits.android {
+            // Keep the color and final passes. The sky has its own LUTs and
+            // aerial perspective pass, independent of the local fog switch.
+            s.ao = false;
+            s.sky_atmosphere = false;
+            s.bloom = false;
+            s.flare = false;
+            s.local_exposure = false;
+            s.fog_density = PostProcessSettings::default().fog_density;
+            s.dust_intensity = 0.;
+            s.exterior_density = 0.;
+            self.adjustments.push(PostProcessAdjustment {
+                fields: &[
+                    "taa", "ssr", "ao", "sky_atmosphere", "fog", "fog_density", "dust_intensity",
+                    "exterior_density", "dof", "motion_blur", "bloom", "flare", "local_exposure",
+                ],
+                reason: "Android compatibility mode".into(),
+            });
+            if s.exposure_mode == ExposureMode::Auto {
+                s.exposure_mode = ExposureMode::Manual;
+                self.adjustments.push(PostProcessAdjustment {
+                    fields: &["exposure_mode"],
+                    reason: "Android uses manual EV compensation without adaptation".into(),
+                });
+            }
         }
         if limits.orthographic {
             s.dust_intensity = 0.;

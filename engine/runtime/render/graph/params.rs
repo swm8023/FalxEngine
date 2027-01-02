@@ -1,8 +1,10 @@
 use super::execute::PassContext;
 use super::pass::PassBuilder;
 use super::resource::RgBufferSlice;
-use crate::fileloader::shader::{Binding, BindingKind};
-use crate::fileloader::shader_v2::ShaderLibraryV2;
+use crate::fileloader::shader::{Binding, BindingKind, Stage};
+use crate::fileloader::shader_v2::{
+    CANONICAL_V2_PREPASS_GROUP0, CANONICAL_V2_SHADOW_GROUP0, MaterialLayout, ShaderLibraryV2,
+};
 use crate::foundation::{Error, Result};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
@@ -93,11 +95,62 @@ pub struct SystemShaderContract {
     pub keywords: &'static [&'static str],
 }
 
+// Synthesized Surface depth programs share the system roles but may also run
+// eval_vertex. Group 1 is bound from this material's layout, not RgPassParams.
+fn matches_depth_material(layout: &MaterialLayout, b: &Binding) -> bool {
+    match b.kind {
+        BindingKind::Storage { read_only: true } => {
+            b.binding == 0
+                && b.name == "material_heap"
+                && b.minimum_size == Some(16) // array<vec4<u32>>
+                && !layout.params.is_empty()
+        }
+        BindingKind::Sampler => layout
+            .samplers
+            .iter()
+            .any(|s| s.binding == b.binding && s.name == b.name),
+        _ => layout.textures.iter().any(|t| {
+            t.binding == b.binding && t.name == b.name && t.dim.to_binding_kind() == b.kind
+        }),
+    }
+}
+
+// bind_v2_static_group0_tail supplies these slots. Older rigid FLXSHD02
+// programs also read user_globals when constructing an unused VertexIn.
+fn surface_depth_tail(role: &str, b: &Binding) -> Option<ParamSlotSchema> {
+    let canonical = if role == "shadow_depth" {
+        CANONICAL_V2_SHADOW_GROUP0
+    } else {
+        CANONICAL_V2_PREPASS_GROUP0
+    };
+    if b.group != 0 || b.binding == 0 {
+        return None;
+    }
+    let spec = canonical
+        .iter()
+        .find(|s| s.binding == b.binding && s.name == b.name && s.kind == b.kind)?;
+    let (kind, uniform_layout) = match spec.kind {
+        BindingKind::Uniform if spec.name == "user_globals" && !b.fields.is_empty() => (
+            ParamSlotKind::Uniform,
+            Some(&crate::render::features::UserGlobalsGpu::LAYOUT),
+        ),
+        BindingKind::Sampler => (ParamSlotKind::Sampler, None),
+        _ => return None,
+    };
+    Some(ParamSlotSchema {
+        group: 0,
+        name: spec.name,
+        kind,
+        optional: true,
+        uniform_layout,
+    })
+}
+
 /// Validates a `SystemShaderContract` against all compiled variants of `contract.role` in `library`:
 /// 1. Every declared keyword exists on the shader.
-/// 2. Per-variant completeness ($R_v \subseteq D$): every reflected `@group(0)` binding exists in
-///    Rust `RgPassParams` with a compatible `BindingKind` and exact `UniformLayout` (`minimum_size`
-///    and every field's `(name, offset)`).
+/// 2. Every reflected binding must match the pass schema or, for generated Surface depth
+///    programs, its canonical static bindings or material layout. Validate uniform sizes
+///    and reflected field offsets against the Rust layout.
 /// 3. Cross-variant dead/typo guard ($D_{\text{required}} \subseteq \bigcup_v R_v$): every
 ///    non-optional Rust binding is referenced by at least one compiled variant of `role`.
 pub fn validate_pass_contract(
@@ -137,12 +190,54 @@ pub fn validate_pass_contract(
     let mut declared = Vec::new();
     (contract.collect_bindings)(&mut declared);
     let mut referenced_declared: HashSet<(u32, &'static str)> = HashSet::new();
+    let depth_pass = match contract.role {
+        "shadow_depth" => Some("shadow"),
+        "pre_depth_opaque" => Some("pre_depth"),
+        "pre_depth_planar_opaque" => Some("planar"),
+        "velocity_opaque" => Some("velocity"),
+        "velocity_skinned_opaque" => Some("velocity_skinned"),
+        _ => None,
+    };
 
     for (shader, variant) in &matched_variants {
+        let surface_depth = shader.domain.is_surface() && depth_pass == Some(variant.pass.as_str());
+        if depth_pass.is_some() {
+            // The view and object buffers are mandatory in each depth program.
+            // A different shader sharing the role cannot supply a missing slot.
+            for slot in declared.iter().filter(|s| !s.optional) {
+                if !variant.bindings.iter().any(|b| {
+                    b.group == slot.group && b.binding == 0 && b.name == slot.name
+                }) {
+                    return Err(Error(format!(
+                        "system shader contract '{}' ({}): missing @group({}) @binding(0) '{}'",
+                        contract.role, shader.path, slot.group, slot.name
+                    )));
+                }
+            }
+        }
         for b in &variant.bindings {
+            if surface_depth && (b.stages.is_empty() || b.stages.contains(&Stage::Compute)) {
+                return Err(Error(format!(
+                    "surface depth '{}' ({}): invalid stages for binding '{}'",
+                    contract.role, shader.path, b.name
+                )));
+            }
+            if surface_depth && b.group == 1 && matches_depth_material(&shader.layout, b) {
+                continue;
+            }
             let Some(slot) = declared
                 .iter()
-                .find(|s| s.group == b.group && s.name == b.name)
+                .find(|s| {
+                    s.group == b.group && s.name == b.name && (depth_pass.is_none() || b.binding == 0)
+                })
+                .copied()
+                .or_else(|| {
+                    if surface_depth {
+                        surface_depth_tail(contract.role, b)
+                    } else {
+                        None
+                    }
+                })
             else {
                 return Err(Error(format!(
                     "system shader contract '{}' ({}): shader requires @group({}) binding '{}' ({:?}) missing from Rust RgPassParams",

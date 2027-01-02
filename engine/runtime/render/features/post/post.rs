@@ -11,7 +11,7 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, Result};
 use crate::render::features::{
     FrameGlobals, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR, SceneTextures,
-    ShaderIndex, ViewBuildContext, common,
+    ShaderIndex, ViewBuildContext, common, sky_atmosphere,
 };
 use crate::render::graph::{
     AttachmentAccess, HistoryFallback, HistoryReuseMode, RenderGraph, ResourceStateFlags, RgHandle,
@@ -212,6 +212,9 @@ impl Plan {
         if !self.enabled {
             return Ok(());
         }
+        if pass.post_process.sky_atmosphere {
+            sky_atmosphere::warm(shader_index, scene_color_format, &pass.post_process, keys)?;
+        }
         if self.ao {
             keys.insert(shader_index.fullscreen_key("post_ao", SCENE_COLOR, &[])?);
             keys.insert(shader_index.fullscreen_key("post_denoise", SCENE_COLOR, &[])?);
@@ -272,6 +275,7 @@ pub struct ViewPostState {
     pub adapt_slot: RgHistorySlot,
     // The shared color slot can change between TAA, SSR and their combination.
     settings: Settings,
+    pub(crate) sky_key: Option<sky_atmosphere::LutKey>,
     // Slots outlive individual effects. Only sample a slot written on the preceding view.
     wrote_taa: bool,
     wrote_adapt: bool,
@@ -571,6 +575,7 @@ impl PostFrameParams {
 
 pub struct ViewPostPlan {
     pub plan: Plan,
+    pub(crate) sky: Option<sky_atmosphere::SkyPlan>,
     pub next: ViewPostState,
     pub frame: PostFrameParams,
     pub atmosphere_buf: Option<gfx::Buffer>,

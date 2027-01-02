@@ -619,6 +619,11 @@ pub struct PostDebugVelocityParams {
 
 /// Complete list of built-in modular post-processing pass contracts.
 pub const POST_CONTRACTS: &[SystemShaderContract] = &[
+    super::sky_atmosphere::TRANSMITTANCE,
+    super::sky_atmosphere::MULTISCATTER,
+    super::sky_atmosphere::SKY_VIEW,
+    super::sky_atmosphere::BACKGROUND,
+    super::sky_atmosphere::AERIAL,
     SystemShaderContract {
         role: "post_ao",
         collect_bindings: PostAoParams::collect_schema,

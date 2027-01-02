@@ -282,11 +282,13 @@ RHI（`gpu::Device` / `WgpuDevice`）支持一等 `gpu::ShaderModule` 句柄（`
 
 [Volume 与 ECS 参数绑定](volume-and-binding.md)采用内核与具体系统解耦设计：`volume/` 通过 `VolumeConsumer` 协议服务上层消费方，仅负责空间、时间与天气参数场求值；`binding/` 通过类型擦除的 `TargetRegistry` 将校验后的槽位原地写入任意已注册组件的 `Resolved<C>`（内建 `LightProfile` 与 `Light`/`Pose`/`Environment` 目标注册归属 `scene/components/volume_bindings.rs`）。World 持有时钟、天气、绑定图和采样缓存，`CompiledTable` 拆分 `layout_generation` 与 `data_revision` 以避免流送加载局部 Profile 时触发绑定图重绑；`publish_volumes` 单次发布后由独立的 `propagate_resolved_poses` 系统增量传播受影响子树的世界变换。场景 v8 列保存声明，Profile 是独立的可复用资产。
 
-[视图提取](../../../engine/runtime/application/systems.rs)与[`render_params`](../../../engine/runtime/environment/render_params.rs)将 `settings/render.toml` 中的 8 项画质/管线开关（[`RenderQualitySettings`](../../../engine/runtime/render/post_process.rs)：`taa`、`history_weight`、`taa_reactivity`、`ao`、`ao_full_res`、`ssr`、`ssr_full_res`、`motion_blur`）、8 个独立原生后处理 Volume 组（`fog`、`exposure`、`color_grading`、`bloom`、`dof`、`lens`、`ao`、`ssr`，共 65 个艺术参数，未覆盖字段直接回退 `Definition` 默认值）以及自定义 `eval_post` 后处理（Volume `custom_post` + Camera `falx.post_process_stack`）按视图和相机装配为 `ViewPostProcess`，再按模块执行跨字段回退并应用平台限制与旁路；同时将 `global_render_params` 与可选 `settings/shader_globals.toml` 自动注册的 `shader_globals` 组升级为支持 `VolumeTarget::View` 空间混合（无局部 Volume 时回退 `World`）。Anchor 决定采样点；切换 Anchor 时，相机投影和历史仍由原视图管理。
+[视图提取](../../../engine/runtime/application/systems.rs)与 [`render_params`](../../../engine/runtime/environment/render_params.rs) 为每台相机组装 `ViewPostProcess`。其中包括工程的 [8 项画质设置](../../../engine/runtime/render/post_process.rs)、[8 组 Volume 的 74 个参数](volume-and-binding.md)和自定义 `eval_post` 后处理。未覆盖字段使用各自的 `Definition` 默认值。提取后按模块处理字段依赖、平台限制与旁路。`global_render_params` 与 `settings/shader_globals.toml` 注册的 `shader_globals` 支持 `VolumeTarget::View` 空间混合，缺少局部 Volume 时回退到 `World`。Anchor 决定采样点，切换 Anchor 不会转移相机的投影和历史。
 
 在编辑器的「项目设置 → 渲染」中调整光照路径与 8 项画质/管线开关，在 Volume Profile 中按需编排 8 组原生后处理、`custom_post` 自定义后处理与 `shader_globals` 全局着色器参数，并用 Volume Debugger 按组/按单字段追踪视图结果。Volume 编辑器已接入统一 `PropertySheet` 控件（支持拖拽实时预览 `commit=false`，松开后只记录一次撤销操作）。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
 
-保存工程时，编辑器将光照路径与 8 项 `RenderQualitySettings` 写入 `settings/render.toml` 的 `[post_process]`（加载时宽容忽略旧版大气/调色键）。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前渲染设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)只接受 v8 的 ECS 场景载荷，需从新版源资产重新构建旧包。Android Vulkan 保留工程配置，[应用层](../../../engine/runtime/application/systems.rs)为 Android 相机使用默认后处理设置。
+保存工程时，编辑器将光照路径与 8 项 `RenderQualitySettings` 写入 `settings/render.toml` 的 `[post_process]`（加载时宽容忽略旧版大气/调色键）。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前渲染设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)只接受 v8 的 ECS 场景载荷，需从新版源资产重新构建旧包。
+
+[Android Vulkan 兼容模式](../../../engine/runtime/environment/render_params/view.rs)保留手动曝光、色调映射、白平衡、调色与暗角等最终颜色处理。自动曝光改用手动 EV 补偿，关闭 TAA、SSR、AO、物理天空、雾、景深、运动模糊、Bloom、镜头光晕和局部曝光。调整原因随视图记录，工程配置保留原值。完整旁路仍会恢复默认设置。
 
 [后处理特性模块](../../../engine/runtime/render/features/post/post.rs)按需创建深度、速度与中间瞬态资源，全部交由 RenderGraph 瞬态资源池自动别名复用，并通过 `HistoryRegistry`（`RgHistorySlot`）托管跨帧 TAA 与自动曝光历史纹理（帧提交成功后原子提交、失败回滚，切换镜头/改变尺寸自动回退 Fallback）。GTAO 在 [post_ao.wesl](../../../engine/assets/shaders/system/post_ao.wesl) 中从深度重建几何信息，并复用切片地平线角同步积分世界空间 Bent Normal。`post_ao` 将 `(ao, view_depth, oct_bent.xy)` 打包写入 `Visibility`（`Rgba16Float`）；`post_denoise` 结合深度梯度执行联合双边滤波，按 `ao_strength` 混合后向 `ScreenAo` 输出 `(ao_final, bent_world.xyz)`，保留 `.r` 通道兼容且不新增 Pass 或纹理。[内置 Lit 着色器](../../../engine/assets/shaders/surface/lit.wesl)读取 `ScreenAo` 后，对环境光与漫反射 IBL 沿用与材质遮蔽取较小值的标量遮蔽，并对 Base IBL、Clearcoat IBL、glTF Sheen 环境高光、无阴影矩形灯以及含烘焙漫反射的无阴影点/聚光的高光计算归一化 Cone-vs-Cone 方向性 Specular Occlusion（与基于材质遮蔽和烘焙地平线的静态标量 Specular Occlusion 取较小值）。纯 SSR 命中仅作保守衰减；已解析的平面反射（`planar_reflection`）在反射命中上沿用原有标量 `visibility`，在解析光源高光上保留原有 `plane_visibility`，均不额外叠加方向性 Specular Occlusion。屏幕空间 AO 关闭（1×1 白色回退）时，回退为仅基于材质遮蔽与烘焙地平线的标量 Specular Occlusion。
 
@@ -305,6 +307,14 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 高光消退后仍有拖影时，可在“抗锯齿 → 时域抗锯齿 · TAA”调高“高光拖影抑制”（`taa_reactivity`，0 到 1，默认 0）。着色器比较重投影前后四个 2×2 邻域的亮度变化，将消退区裁剪后的历史颜色向当前帧 3×3 邻域均值靠拢，保留原历史权重。只有四处共同变暗时才放宽峰值限制，放宽量取决于最小降幅，最多为一个邻域亮度标准差。沿单轴突变的细线、快速运动、高反差和深度不连续处会减弱或跳过修正。[扫光回放测试](../../../engine/tools/temporal-sweep.test.mjs)同时检查切镜、遮挡恢复、轮辐和玻璃边缘。
 
 仅当 TAA 开启且两项参数均大于 0 时，[管线](../../../engine/runtime/render/features/post/params.rs)才选择 `TAA_REACTIVE` 变体。每个候选像素最多增加 8 次双线性采样，强度复用 `TaaParams.eye.w`，无需新增 Pass、纹理或缓冲。若兼容的着色器库缺少该变体，运行时回退到基础 TAA。[时域测试](../../../engine/tools/temporal-response.test.mjs)
+
+#### 物理天空与空气透视
+
+在 Volume Profile 的 `fog` 组中打开 `sky_atmosphere`。此开关默认关闭，独立于局部雾。用 `sky_sea_level` 设定地表切点的世界 Y 高度，单位为米。方向光控制太阳方向与颜色，日盘角半径由 `atan(source_radius)` 还原，零值回退到 0.00465 弧度。主视图在不透明几何之后、玻璃快照之前合成天空和空气透视，后续统一曝光。平面捕获仍用原天空盒。
+
+[天空模块](../../../engine/runtime/render/features/sky_atmosphere.rs)按视图保存三张 RGBA16F 查找表。透射率表为 256 × 64，多重散射表为 32 × 32，天空视图表为 192 × 108，合计 298 KiB。改变瑞利散射、米氏散射密度或臭氧时重算三张表。地表反照率变化重算后两张。高度或太阳仰角变化只重算最后一张。单独旋转相机或调曝光可以复用全部表。
+
+将 `sky_aerial_perspective` 设为 0 可只替换背景。无法采样场景深度或缺少空气透视入口时也只绘制背景。缺少必要的天空角色时回退原天空盒。可对照[生产着色器](../../../engine/assets/shaders/system/sky_atmosphere.wesl)、[原生离屏测试](../../../engine/tools/shader-build/tests/sky_atmosphere.rs)和[浏览器像素测试](../../../engine/tools/sky-atmosphere-webgpu.test.mjs)。
 
 #### 局部灯雾散射
 

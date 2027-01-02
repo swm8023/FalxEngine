@@ -250,13 +250,17 @@ pub(crate) fn build_view_pass_resources(
     } else {
         pass.exposure
     };
-    let primary_sky = make_sky(
-        resources,
-        view_proj,
-        eye,
-        primary_exposure,
-        scene_color_format,
-    )?;
+    let primary_sky = if post_plan.is_some_and(|p| p.sky.is_some()) {
+        None
+    } else {
+        make_sky(
+            resources,
+            view_proj,
+            eye,
+            primary_exposure,
+            scene_color_format,
+        )?
+    };
 
     let mut planar_views = Vec::with_capacity(captures.views.len());
     for pv in &captures.views {

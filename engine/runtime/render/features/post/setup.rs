@@ -67,10 +67,13 @@ fn prepare_view_post(
     let base = view.view_proj;
     let vp = Mat4::from_translation(Vec3::new(j[0] * 2.0, -j[1] * 2.0, 0.0)) * base;
 
+    // These are radiometric tables. A camera cut or resize alone does not invalidate them.
+    let sky = sky_atmosphere::SkyPlan::new(view, vp, prev_post_state.and_then(|p| p.sky_key));
     let mut next = ViewPostState {
         taa_slot,
         adapt_slot,
         settings: *s,
+        sky_key: sky.as_ref().map(|p| p.key),
         wrote_taa: plan.temporal,
         wrote_adapt: plan.exposure,
         camera: pass.camera,
@@ -182,6 +185,7 @@ fn prepare_view_post(
     let ssr_history = if s.ssr { old_taa } else { None };
     Ok(ViewPostPlan {
         plan,
+        sky,
         next,
         frame,
         atmosphere_buf,

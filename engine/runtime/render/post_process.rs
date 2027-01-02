@@ -107,6 +107,19 @@ pub struct PostProcessSettings {
     /// Extinction outdoors, starting at the local reflection volume boundary.
     pub exterior_density: f32,
     pub exterior_color: [f32; 3],
+    /// Replace the primary background. Independent of the local fog switch.
+    pub sky_atmosphere: bool,
+    /// World Y in metres at the ground tangent point (X = Z = 0).
+    pub sky_sea_level: f32,
+    /// Relative to Earth sea-level coefficients and ozone column.
+    pub sky_rayleigh: f32,
+    pub sky_mie: f32,
+    pub sky_mie_g: f32,
+    pub sky_ozone: f32,
+    pub sky_ground_albedo: f32,
+    pub sky_multiple_scattering: f32,
+    /// Optical depth multiplier on opaque geometry. Zero keeps the sky only.
+    pub sky_aerial_perspective: f32,
     pub filmic: bool,
     pub local_exposure: bool,
     pub highlight_contrast: f32,
@@ -185,6 +198,15 @@ impl Default for PostProcessSettings {
             dust_intensity: 0.0,
             exterior_density: 0.,
             exterior_color: [0.75, 1.0, 1.35],
+            sky_atmosphere: false,
+            sky_sea_level: 0.,
+            sky_rayleigh: 1.,
+            sky_mie: 1.,
+            sky_mie_g: 0.8,
+            sky_ozone: 1.,
+            sky_ground_albedo: 0.3,
+            sky_multiple_scattering: 1.,
+            sky_aerial_perspective: 1.,
             filmic: false,
             local_exposure: false,
             highlight_contrast: 0.8,
@@ -247,6 +269,7 @@ impl PostProcessSettings {
             || self.ao
             || self.ssr
             || self.fog
+            || self.sky_atmosphere
             || self.filmic
             || self.local_exposure
             || self.exposure_mode != ExposureMode::Camera
@@ -360,6 +383,14 @@ numeric_fields! {
         fog_distance: (0.1, 1000.),
         dust_intensity: (0., 10.),
         exterior_density: (0., 4.),
+        sky_sea_level: (-100000., 100000.),
+        sky_rayleigh: (0., 8.),
+        sky_mie: (0., 20.),
+        sky_mie_g: (-0.95, 0.95),
+        sky_ozone: (0., 8.),
+        sky_ground_albedo: (0., 1.),
+        sky_multiple_scattering: (0., 2.),
+        sky_aerial_perspective: (0., 8.),
         exposure_ev: (-16., 16.),
         highlight_contrast: (0., 1.5),
         shadow_contrast: (0., 1.5),

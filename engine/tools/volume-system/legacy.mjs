@@ -28,6 +28,19 @@ async function frame(page, pose) {
 
 const POST_GROUPS = ["fog", "exposure", "color_grading", "bloom", "dof", "lens", "ao", "ssr"];
 
+// Sparse v1 fog profiles must still resolve every new sky control, with the
+// original skybox selected. Missing fields must not pass as falsy values.
+export function assertLegacyPostValues(values, shot) {
+  assert.equal(Object.keys(values).length, 74, shot + " post-process fields");
+  assert.deepEqual(values.sky_atmosphere, { bool: false }, shot + " keeps the original skybox");
+  for (const [key, expected] of Object.entries({
+    sky_sea_level: 0, sky_rayleigh: 1, sky_mie: 1, sky_mie_g: .8, sky_ozone: 1,
+    sky_ground_albedo: .3, sky_multiple_scattering: 1, sky_aerial_perspective: 1,
+  })) {
+    near(values[key]?.float, expected, shot + " " + key);
+  }
+}
+
 async function view(page, play = false) {
   return page.evaluate(({ play, groups }) => {
     const api = window.t13.volume;
@@ -67,6 +80,9 @@ async function director(page, t, homeEye) {
   const home = await shot(null, homeEye, false);
   const close = await shot("Digit3", [.72, 1.313, -.805], true);
   const back = await shot("Home", homeEye, false);
+  for (const [name, values] of Object.entries({ home, close, back })) {
+    assertLegacyPostValues(values, "director " + name);
+  }
   near(home.focus_distance.float, 4);
   near(close.focus_distance.float, 2.16020656);
   near(close.aperture.float, 2.8);
@@ -93,7 +109,7 @@ export async function legacy(t, paths, name) {
     for (const [key, pose] of Object.entries(poses[name])) {
       const before = await frame(page, pose);
       const baseline = await view(page);
-      assert.equal(Object.keys(baseline.values).length, 65);
+      assertLegacyPostValues(baseline.values, name + " " + key);
       assert.ok(new Set(before).size > 20, "empty viewport");
       const path = await page.evaluate(() => [...document.querySelectorAll("[data-id][data-loaded=true]")]
         .map(e => e.dataset.id).filter(s => /^\d+$/.test(s)).map(Number).slice(0,1));
@@ -105,7 +121,7 @@ export async function legacy(t, paths, name) {
       const current = await view(page);
       assert.deepEqual(current.values, baseline.values);
       const error = after.reduce((n, v, i) => n + Math.abs(v - before[i]), 0) / before.length;
-      t.diagnostic(key + " 65 volume fields unchanged · RGB MAE " + error.toFixed(4) + "/255 · fog " +
+      t.diagnostic(key + " 74 volume fields unchanged · original skybox · RGB MAE " + error.toFixed(4) + "/255 · fog " +
         current.values.fog_density.float + " · eye " + pose.eye);
       assert.ok(error < 4, "same shot changed at " + key);
       output[key] = before;

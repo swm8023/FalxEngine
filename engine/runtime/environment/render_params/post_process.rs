@@ -47,6 +47,20 @@ fn post_field(key: &str, default: Value, semantic: &str, unit: &str) -> FieldDef
     if field.kind() == ValueKind::Enum {
         field.choices = MODES.map(|mode| mode_key(mode).into()).into();
     }
+    // The profile inspector also shows the stable key next to the display name.
+    field.display_name = match key {
+        "sky_atmosphere" => "物理天空 / Sky Atmosphere",
+        "sky_sea_level" => "海平面高度（世界 Y）",
+        "sky_rayleigh" => "瑞利散射密度 / Rayleigh",
+        "sky_mie" => "气溶胶密度 / Mie",
+        "sky_mie_g" => "米氏散射各向异性 g",
+        "sky_ozone" => "臭氧吸收倍率",
+        "sky_ground_albedo" => "地表反照率",
+        "sky_multiple_scattering" => "多重散射倍率",
+        "sky_aerial_perspective" => "空气透视倍率（0 仅天空）",
+        _ => return field,
+    }
+    .into();
     field
 }
 
@@ -109,7 +123,7 @@ post_module!(
     POST_FOG,
     0,
     "engine.post_fog",
-    "Fog",
+    "Fog & Sky Atmosphere",
     {
         fog: bool, "toggle", "";
         fog_density: f32, "density", "/m";
@@ -121,6 +135,15 @@ post_module!(
         dust_intensity: f32, "strength", "";
         exterior_density: f32, "density", "/m";
         exterior_color: LinearColor => LinearColor, "linear_rgb", "";
+        sky_atmosphere: bool, "toggle", "";
+        sky_sea_level: f32, "altitude", "m";
+        sky_rayleigh: f32, "density_scale", "";
+        sky_mie: f32, "density_scale", "";
+        sky_mie_g: f32, "anisotropy", "";
+        sky_ozone: f32, "absorption_scale", "";
+        sky_ground_albedo: f32, "albedo", "";
+        sky_multiple_scattering: f32, "strength", "";
+        sky_aerial_perspective: f32, "optical_depth_scale", "";
     }
 );
 
@@ -302,7 +325,7 @@ pub struct PostProcessSlots {
 }
 
 impl PostProcessSlots {
-    /// All 73 fields of `PostProcessSettings` (8 quality + 65 Volume), used for
+    /// All fields of `PostProcessSettings`, used for
     /// view-level full-bypass / Android compatibility adjustment reporting.
     pub const ALL_KEYS: &'static [&'static str] = &[
         "taa",
@@ -326,6 +349,15 @@ impl PostProcessSlots {
         "dust_intensity",
         "exterior_density",
         "exterior_color",
+        "sky_atmosphere",
+        "sky_sea_level",
+        "sky_rayleigh",
+        "sky_mie",
+        "sky_mie_g",
+        "sky_ozone",
+        "sky_ground_albedo",
+        "sky_multiple_scattering",
+        "sky_aerial_perspective",
         "filmic",
         "local_exposure",
         "highlight_contrast",
@@ -406,8 +438,8 @@ impl PostProcessSlots {
         ]
     }
 
-    /// Exhaustively assemble all 73 fields from `RenderQualitySettings` (8 fields)
-    /// and the 8 modular Volume snapshots (65 fields). Compiler checks ensure zero
+    /// Exhaustively assemble all fields from `RenderQualitySettings`
+    /// and the modular Volume snapshots. Compiler checks ensure zero
     /// missing or duplicated fields.
     pub(super) fn unpack(
         &self,
@@ -430,7 +462,7 @@ impl PostProcessSlots {
             // Group: ssr (2)
             ssr_strength: read(s.ssr, self.ssr.ssr_strength, "ssr_strength")?,
             ssr_distance: read(s.ssr, self.ssr.ssr_distance, "ssr_distance")?,
-            // Group: fog (10)
+            // Group: fog and atmospheric sky
             fog: read(s.fog, self.fog.fog, "fog")?,
             fog_density: read(s.fog, self.fog.fog_density, "fog_density")?,
             fog_color: read(s.fog, self.fog.fog_color, "fog_color")?.into(),
@@ -441,6 +473,19 @@ impl PostProcessSlots {
             dust_intensity: read(s.fog, self.fog.dust_intensity, "dust_intensity")?,
             exterior_density: read(s.fog, self.fog.exterior_density, "exterior_density")?,
             exterior_color: read(s.fog, self.fog.exterior_color, "exterior_color")?.into(),
+            sky_atmosphere: read(s.fog, self.fog.sky_atmosphere, "sky_atmosphere")?,
+            sky_sea_level: read(s.fog, self.fog.sky_sea_level, "sky_sea_level")?,
+            sky_rayleigh: read(s.fog, self.fog.sky_rayleigh, "sky_rayleigh")?,
+            sky_mie: read(s.fog, self.fog.sky_mie, "sky_mie")?,
+            sky_mie_g: read(s.fog, self.fog.sky_mie_g, "sky_mie_g")?,
+            sky_ozone: read(s.fog, self.fog.sky_ozone, "sky_ozone")?,
+            sky_ground_albedo: read(s.fog, self.fog.sky_ground_albedo, "sky_ground_albedo")?,
+            sky_multiple_scattering: read(
+                s.fog, self.fog.sky_multiple_scattering, "sky_multiple_scattering",
+            )?,
+            sky_aerial_perspective: read(
+                s.fog, self.fog.sky_aerial_perspective, "sky_aerial_perspective",
+            )?,
             // Group: color_grading (10)
             filmic: read(s.color_grading, self.color_grading.filmic, "filmic")?,
             white_balance: read(
@@ -541,6 +586,15 @@ impl PostProcessSlots {
             "dust_intensity" => settings.dust_intensity.into_value(),
             "exterior_density" => settings.exterior_density.into_value(),
             "exterior_color" => LinearColor(settings.exterior_color).into_value(),
+            "sky_atmosphere" => settings.sky_atmosphere.into_value(),
+            "sky_sea_level" => settings.sky_sea_level.into_value(),
+            "sky_rayleigh" => settings.sky_rayleigh.into_value(),
+            "sky_mie" => settings.sky_mie.into_value(),
+            "sky_mie_g" => settings.sky_mie_g.into_value(),
+            "sky_ozone" => settings.sky_ozone.into_value(),
+            "sky_ground_albedo" => settings.sky_ground_albedo.into_value(),
+            "sky_multiple_scattering" => settings.sky_multiple_scattering.into_value(),
+            "sky_aerial_perspective" => settings.sky_aerial_perspective.into_value(),
             "filmic" => settings.filmic.into_value(),
             "local_exposure" => settings.local_exposure.into_value(),
             "highlight_contrast" => settings.highlight_contrast.into_value(),

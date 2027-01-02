@@ -48,9 +48,13 @@ pub fn synthesize_surface_passes(
     } else {
         String::new()
     };
+    // A dead VertexIn still reflects user_globals on rigid depth variants.
+    // Only vertex hooks need the time and per-object inputs.
+    let vertex_input = "    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);";
     let vertex_hook_call = if has_wpo {
         format!(
-            "    let vout = {user_module_path}::eval_vertex(vin, mat);\n\
+            "{vertex_input}\n\
+             let vout = {user_module_path}::eval_vertex(vin, mat);\n\
              let world_pos = base_world + vout.world_offset;\n\
              let final_n = select(world_n, normalize(vout.normal_override), vout.use_normal_override != 0u);\n"
         )
@@ -162,7 +166,6 @@ fn falx_forward_vs(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
     return FalxForwardVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -236,7 +239,6 @@ fn falx_gbuffer_vs(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
     return FalxGBufferVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -305,7 +307,6 @@ fn falx_shadow_vs(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = shadow.light_view_projection * vec4<f32>(world_pos, 1.0);
     return FalxShadowVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -368,7 +369,6 @@ fn falx_pre_depth_vs(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = geometry.vp * vec4<f32>(world_pos, 1.0);
     return FalxDepthVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -434,7 +434,6 @@ fn {vs_entry}(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}{prev_hook}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
     let old_c = geometry.previous_vp * vec4<f32>(prev_world_pos, 1.0);
     return FalxVelocityVarying(now_c, now_c, old_c, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
@@ -522,7 +521,6 @@ fn falx_planar_vs(
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = planar_geometry.vp * vec4<f32>(world_pos, 1.0);
     return FalxPlanarVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -558,7 +556,8 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
         };
         let vs_call = if let Some(vfn) = &extra.vertex_fn {
             format!(
-                "    let vout = {user_module_path}::{vfn}(vin, mat);\n\
+                "{vertex_input}\n\
+                 let vout = {user_module_path}::{vfn}(vin, mat);\n\
                  let world_pos = base_world + vout.world_offset;\n\
                  let final_n = select(world_n, normalize(vout.normal_override), vout.use_normal_override != 0u);\n"
             )
@@ -602,7 +601,6 @@ fn falx_extra_vs(
 {extra_vs_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
-    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vs_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
     return FalxExtraVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
