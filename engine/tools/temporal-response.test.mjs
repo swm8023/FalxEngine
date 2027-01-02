@@ -31,6 +31,10 @@ test("WebGPU TAA removes coherent bright history while preserving isolated highl
     for (const [name, [a, b]] of Object.entries(result.guards)) {
       assert.ok(Math.abs(a - b) < 0.0001, name + " changed: " + [a, b]);
     }
+    for (const name of ["cut", "depth-cut", "no-history"]) {
+      assert.equal(result.guards[name][1], result.guards["no-history"][0], name);
+    }
+    assert.ok(result.guards["steady-corner"][1] > 0.059, "keep valid history below the peak");
     assert.ok(result.depth.every(z => Math.abs(z - 1) < 0.001));
   } finally {
     await browser.close();
@@ -66,15 +70,20 @@ async function measure(passes) {
     queue.writeTexture({ texture: t }, pixels, { bytesPerRow: size[0] * 8 }, size);
     return t.createView();
   }
-  // Same center history in both cases. Only the broad fade has supporting neighbors.
-  const src = image((x, y) => {
-    const c = !x && !y ? 0.055 : ((x + y) & 1) ? 0.047 : 0.063;
+  const checker = contrast => image((x, y) => {
+    const c = !x && !y ? 0.055 : 0.055 + (((x + y) & 1) ? -contrast : contrast);
     return [c, c, c, 1];
   });
+  const normal = checker(0.008), textured = checker(0.012);
   const z = [];
   async function pixel(index, strength, kind = "") {
+    const src = kind === "steady-corner" ? textured : normal;
     const history = image((x, y) => {
-      const unsupported = (kind === "isolated" && (x || y)) || (kind === "one-side" && x < 0);
+      // The old center is below the textured peak. Three fading quadrants
+      // must not relax that peak while the fourth stays at the current mean.
+      if (kind === "steady-corner" && !x && !y) return [0.061, 0.061, 0.061, 1];
+      const unsupported = (kind === "isolated" && (x || y)) || (kind === "one-side" && x < 0)
+        || (kind === "steady-corner" && x < 0 && y < 0);
       const c = kind === "rising" ? 0.020 : unsupported ? 0.055 : 0.092;
       const d = kind === "depth-cut" || (kind === "boundary" && x > 0) ? 2 : 1;
       return [c, c, c, d];
@@ -112,7 +121,7 @@ async function measure(passes) {
   }
   const fade = [await pixel(0, 1), await pixel(1, 0), await pixel(1, 0.5), await pixel(1, 1)];
   const guards = {};
-  for (const key of ["isolated", "one-side", "rising", "boundary", "depth-cut", "cut", "fast", "no-history"]) {
+  for (const key of ["isolated", "one-side", "steady-corner", "rising", "boundary", "depth-cut", "cut", "fast", "no-history"]) {
     guards[key] = [await pixel(0, 1, key), await pixel(1, 1, key)];
   }
   const error = await device.popErrorScope();

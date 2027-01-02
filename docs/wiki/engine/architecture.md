@@ -302,7 +302,7 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 
 [项目设置](../../../engine/runtime/render/post_process.rs)默认关闭 TAA 和 [SSR](reflection-probes.md#屏幕空间反射的边缘过渡)。启用任一项都会运行 [TemporalAA](../../../engine/runtime/render/features/post/effects.rs)，用同一张[历史纹理](../../../engine/runtime/render/features/post/setup.rs)保存颜色和深度。单开 SSR 时不抖动投影，也不混合历史颜色。开启 TAA 后，`history_weight` 控制全画面的历史权重，默认 0.9。调低它可加快响应，也可能让细线闪烁。设为 0 仍有投影抖动。
 
-高光消退后仍有拖影时，可在“抗锯齿 → 时域抗锯齿 · TAA”调高“高光拖影抑制”（`taa_reactivity`，0 到 1，默认 0）。着色器比较重投影前后四个 2×2 邻域的亮度变化，若一致变暗，就把裁剪后的历史颜色向当前帧 3×3 邻域均值靠拢，保留原历史权重。亮起时不做这项修正，快速运动、高反差和深度不连续处会减弱或跳过修正。
+高光消退后仍有拖影时，可在“抗锯齿 → 时域抗锯齿 · TAA”调高“高光拖影抑制”（`taa_reactivity`，0 到 1，默认 0）。着色器比较重投影前后四个 2×2 邻域的亮度变化，将消退区裁剪后的历史颜色向当前帧 3×3 邻域均值靠拢，保留原历史权重。只有四处共同变暗时才放宽峰值限制，放宽量取决于最小降幅，最多为一个邻域亮度标准差。沿单轴突变的细线、快速运动、高反差和深度不连续处会减弱或跳过修正。[扫光回放测试](../../../engine/tools/temporal-sweep.test.mjs)同时检查切镜、遮挡恢复、轮辐和玻璃边缘。
 
 仅当 TAA 开启且两项参数均大于 0 时，[管线](../../../engine/runtime/render/features/post/params.rs)才选择 `TAA_REACTIVE` 变体。每个候选像素最多增加 8 次双线性采样，强度复用 `TaaParams.eye.w`，无需新增 Pass、纹理或缓冲。若兼容的着色器库缺少该变体，运行时回退到基础 TAA。[时域测试](../../../engine/tools/temporal-response.test.mjs)
 
