@@ -87,6 +87,51 @@ fn irradiance_volume_is_shared_by_lit_paths_without_an_extra_sampled_texture() {
 }
 
 #[test]
+fn surface_shadow_and_builtin_shadow_validate_in_the_same_library() {
+    let requests = [
+        "engine/surface/lit.shader.toml",
+        "engine/system/shadow.shader.toml",
+    ]
+    .map(ShaderCompileRequestV2::default_only);
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let lib = build_library_v2(
+            &repo_root(),
+            &ProjectSources::new(),
+            &requests,
+            target,
+            false,
+        )
+        .unwrap();
+        assert!(
+            lib.shaders
+                .iter()
+                .all(|s| s.variants.iter().any(|v| v.role == "shadow_depth"))
+        );
+        let contracts = builtin_system_shader_contracts();
+        ShaderIndex::build(&lib)
+            .validate_present_contracts(&lib, &contracts)
+            .unwrap();
+        let mut broken = lib.clone();
+        let system = broken
+            .shaders
+            .iter_mut()
+            .find(|s| s.path.contains("/system/"))
+            .unwrap();
+        let pass = system
+            .variants
+            .iter_mut()
+            .find(|v| v.role == "shadow_depth")
+            .unwrap();
+        pass.bindings[0].name = "incorrect_binding".into();
+        assert!(
+            ShaderIndex::build(&broken)
+                .validate_present_contracts(&broken, &contracts)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     let library = compile_all_builtin_system_shaders();
     let contracts = builtin_system_shader_contracts();

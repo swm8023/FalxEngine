@@ -81,6 +81,7 @@ fn fixture() -> (ShaderLibraryV2, Frame) {
     lib.shaders.push(ShaderEntry {
         uid: AssetUid::deterministic("falx.engine", "/shaders/skinning"),
         path: "engine/skinning.shader.toml".into(),
+        domain: crate::fileloader::shader_v2::ShaderDomain::Compute,
         name: "Skinning".into(),
         variants: vec![CompiledVariant {
             pass: "skinning".into(),

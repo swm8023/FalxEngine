@@ -856,6 +856,9 @@ impl ShaderIndex {
                 continue;
             }
             let has_compiled_blob = library.shaders.iter().any(|shader| {
+                if shader.domain == ShaderDomain::Surface {
+                    return false;
+                }
                 shader.variants.iter().any(|v| {
                     v.role == contract.role
                         && v.stages.iter().any(|st| {
