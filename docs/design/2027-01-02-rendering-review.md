@@ -261,6 +261,20 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 以上验证使用真实资源包、测试签名和占位的平台二进制描述符。播放器启动、窗口重建、多相机实际级数、编辑器撤销与重做仍待接入验证。
 
+#### WebGPU 级联图集采样
+
+主管在无头 Edge 上复跑 [WebGPU 回归](../../engine/tools/render-csm-webgpu.test.mjs)，适配器为 Intel Xe-LPG，`fallback=false`。测试从生产着色器直接提取[选级和 PCF](../../engine/assets/shaders/include/scene_common.wesl)、[软阴影](../../engine/assets/shaders/include/lighting.wesl)与[雾和尘埃采样](../../engine/assets/shaders/system/post_atmosphere.wesl)。使用合成相机和 128 × 256 的 D32F 图集，按 3472 B 的 View、448 B 的组 0 绑定 23 和 352 B 的大气参数传入数据。
+
+| 硬件读回 | 结果 |
+| --- | --- |
+| 7112 个表面样本 | PCF 最大绝对误差约 1.99 × 10⁻⁸。软阴影按 16 个相位取均值，与圆形光源可见面积的最大差约 0.00338 |
+| 6136 个雾与尘埃样本，112 条雾积分射线 | 选级和过渡权重最大误差均为 0。雾积分最大绝对误差约 2.11 × 10⁻⁷ |
+| 3360 对相邻页对照 | 相邻页深度改变 0.8125，当前页各通道的最大变化为 0 |
+
+测试覆盖单级回退、二级和四级、零重叠、末级淡出及主相机与捕获相机位置变化。主管另在内存中轮换二级、四级的图集页地址，72 个中心点和 320 条积分射线均跟随新的页地址。再将页深度跨度设为 16、32、128 米，按尘埃过渡距离的 25%、50%、75% 取样，54 个读数与预期的最大绝对差约 0.000075。
+
+本次验收覆盖浏览器着色器采样。完整 Web 播放器从工程设置到屏幕的链路、Android 多级画面和整帧成本仍待实测。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
