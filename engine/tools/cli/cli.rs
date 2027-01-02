@@ -1,4 +1,6 @@
 mod analyze;
+#[cfg(all(test, windows, feature = "driven-verify"))]
+mod driven_verify;
 mod android_build;
 mod animation_thumbnail;
 mod export;
@@ -2032,8 +2034,12 @@ mod tests {
 
         let root = workspace_root();
 
-        // Verify migrated examples/pbr
-        let pbr = project_assets::load_project_store(&root.join("examples/pbr")).unwrap();
+        // A worktree does not contain the ignored local projects. Use a
+        // verification copy when supplied, but always cook both real fixtures.
+        let examples = std::env::var_os("FALX_TEST_EXAMPLES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("examples"));
+        let pbr = project_assets::load_project_store(&examples.join("pbr")).unwrap();
         let (pbr_cooked, _) = project_assets::cook_store_project(
             pbr.store.as_ref(),
             &pbr.manifest,
@@ -2044,7 +2050,7 @@ mod tests {
         assert!(pbr_cooked.len() >= 6);
 
         // Verify examples/small-scene across PC (BC), Android (ASTC), and Web + multi-.fpak!
-        let small = project_assets::load_project_store(&root.join("examples/small-scene")).unwrap();
+        let small = project_assets::load_project_store(&examples.join("small-scene")).unwrap();
         let (pc_cooked, _) = project_assets::cook_store_project(
             small.store.as_ref(),
             &small.manifest,

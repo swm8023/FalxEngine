@@ -10,6 +10,7 @@ path = "cli.rs"
 
 [features]
 scene-gpu = ["falx-runtime/pc-vulkan"]
+driven-verify = ["falx-runtime/pc-vulkan", "falx-runtime/profiler"]
 
 [dependencies]
 brotli = "8"
