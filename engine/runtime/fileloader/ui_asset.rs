@@ -844,6 +844,11 @@ pub struct BootManifest {
     pub lighting_path: Option<LightingPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_map_size: Option<u32>,
+    #[serde(
+        default = "crate::render::default_max_lights",
+        deserialize_with = "read_max_lights"
+    )]
+    pub max_lights: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font: Option<AssetUid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -868,6 +873,16 @@ fn default_platform() -> String {
 
 fn default_shaders() -> String {
     "shaders.fshader".to_owned()
+}
+
+// Signed cloud manifests also deserialize the nested boot directly.
+fn read_max_lights<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<u32, D::Error> {
+    let limit = u32::deserialize(de)?;
+    if (1..=crate::render::default_max_lights()).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(serde::de::Error::custom("max_lights must be in [1, 32]"))
+    }
 }
 
 impl BootManifest {
@@ -972,6 +987,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn light_budget_validates_explicit_limits_but_accepts_legacy_boot_json() {
+        let mut json = serde_json::json!({
+            "version": BOOT_MANIFEST_VERSION,
+            "entry_scene": AssetUid::deterministic("test", "budget"),
+        });
+        let parse =
+            |json: &serde_json::Value| BootManifest::parse_json(&serde_json::to_vec(json).unwrap());
+        assert!(parse(&json).is_ok());
+        for n in [0, 33] {
+            json["max_lights"] = n.into();
+            assert!(parse(&json).is_err());
+        }
+        for n in [1, 8, 16, 32] {
+            json["max_lights"] = n.into();
+            let saved = serde_json::to_value(parse(&json).unwrap()).unwrap();
+            assert_eq!(saved["max_lights"], n);
+        }
+    }
+
+    #[test]
     fn ui_behavior_font_and_boot_manifest_roundtrip() {
         let tex_uid = AssetUid::deterministic("test", "/assets/textures/btn");
         let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
@@ -1056,6 +1091,7 @@ mod tests {
             shaders: "shaders.fshader".into(),
             lighting_path: Some(LightingPath::Deferred),
             shadow_map_size: Some(2048),
+            max_lights: 16,
             default_font: Some(font_uid),
             scenes,
             ui_layouts: BTreeMap::new(),

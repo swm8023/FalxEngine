@@ -264,8 +264,9 @@ impl crate::application::WorldCommand for StartEntry {
             if let Some(budget) = boot.streaming_budget {
                 app.lifecycle.set_budget(budget);
             }
-            if let Some(size) = boot.shadow_map_size {
-                for pipeline in app.pipelines.values_mut() {
+            for pipeline in app.pipelines.values_mut() {
+                pipeline.max_lights = boot.max_lights;
+                if let Some(size) = boot.shadow_map_size {
                     pipeline.shadow_map_size = size;
                 }
             }
@@ -618,6 +619,70 @@ pub fn stream_root_asset_with_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_budget_from_boot_reaches_the_play_camera() {
+        use crate::fileloader::cooked::{
+            BOOT_MANIFEST_VERSION, BootManifest, LightData, LightKind,
+        };
+        use crate::scene::{Light, Pose};
+
+        let uid = AssetUid::deterministic("test", "light_budget");
+        for limit in [Some(8), Some(16), Some(32), None] {
+            let mut json = serde_json::json!({
+                "version": BOOT_MANIFEST_VERSION, "entry_scene": uid,
+            });
+            if let Some(n) = limit {
+                json["max_lights"] = n.into();
+            }
+            let boot = BootManifest::parse_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+            let entry = EntryWorld {
+                uid,
+                root: EntryRoot::Scene(SceneAsset::default()),
+                boot: Some(boot),
+                factory: None,
+            };
+            let mut app = crate::application::Application::default();
+            entry.start(&mut app, 320, 240).unwrap();
+            let world = app.worlds.get_mut(&app.active_world.unwrap()).unwrap();
+            world
+                .ecs
+                .spawn((Pose::default(), Light(LightData::default())));
+            for i in 0..40 {
+                world.ecs.spawn((
+                    Pose::default(),
+                    Light(LightData {
+                        kind: LightKind::Point,
+                        intensity: (i + 1) as f32,
+                        cast_shadow: i == 0 || i == 39,
+                        ..Default::default()
+                    }),
+                ));
+            }
+            let frame = app.frame(0.).unwrap();
+            let pass = &frame.pbr_passes[0];
+            let n = limit.unwrap_or(32) as usize;
+            assert_eq!(pass.lights.len(), 1 + n);
+            let packed = crate::render::features::collect_lights(pass, 0.);
+            assert!(packed.shadow_enabled);
+            assert_eq!(packed.punctual.len(), n);
+            assert_eq!(
+                packed
+                    .punctual
+                    .iter()
+                    .filter(|light| light.color_intensity[3] > 0.)
+                    .map(|light| light.color_intensity[0])
+                    .collect::<Vec<_>>(),
+                [40.]
+            );
+            assert!(
+                pass.lights
+                    .iter()
+                    .filter(|l| l.data.kind == LightKind::Point)
+                    .all(|l| l.data.intensity > (40 - n) as f32)
+            );
+        }
+    }
 
     #[test]
     fn a_cancelled_result_cannot_fail_a_new_request_for_the_same_uid() {

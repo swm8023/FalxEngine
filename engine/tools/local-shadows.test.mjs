@@ -42,7 +42,7 @@ test("local shadow projection, soft filtering, bias and atlas isolation", async 
   }
   const axes = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
   for (const f of [...axes, unit([.71, -.6, .32]), unit([.1, -.98, .15]), unit([.7, -.2, -.1])]) {
-    for (const scale of [-.5, -1.4, -5]) {
+    for (const scale of [-.82 / Math.tan(Math.PI / 3), -.5, -1.4, -5]) {
       sample(f, .32, .37, 0, { scale });
       sample(f, -.32, .37, 1, { scale });
       sample(f, .32, -.37, 1, { scale });
@@ -54,6 +54,20 @@ test("local shadow projection, soft filtering, bias and atlas isolation", async 
       sample(f, -.25, .25, i === 4 ? 1 : "neighbor", { kind, scale: .82, tile: 0 });
     }
   }
+  // Isolate each page in turn. Approach both sides of the cube seams and
+  // corners, with exactly one page containing an asymmetric blocker.
+  const cube = cases.length;
+  for (const [i, f] of axes.entries()) {
+    for (const kind of [1, 2]) {
+      const options = { kind, scale: .82, tile: 0, radius: 0 };
+      for (const [x, y] of [[.8199, .25], [.25, .8199], [.8199, .8199]]) {
+        sample(f, x, y, i, options);
+        sample(f, -x, y, -1, options);
+        sample(f, x, -y, -1, options);
+      }
+    }
+  }
+  const endCube = cases.length;
   const forward = [0, 0, -1];
   for (let i = 0; i < 16; i++) {
     const disk = { phase: i / 16, radius: .32 };
@@ -77,9 +91,16 @@ test("local shadow projection, soft filtering, bias and atlas isolation", async 
     }
   }
   await withGpuPage(async page => {
-    const [filled, open] = await page.evaluate(run, { code, inputs: cases.map(c => c.data) });
+    const [filled, open, ...faces] = await page.evaluate(run, { code, inputs: cases.map(c => c.data) });
     for (const [i, { expected, data }] of cases.entries()) {
       const context = `receiver ${i} [${data}] returned ${filled[i]}, ${open[i]}`;
+      if (i >= cube && i < endCube) {
+        for (let face = 0; face < 6; face++) {
+          assert.ok(Math.abs(faces[face][i] - (expected === face ? 0 : 1)) < .001,
+            `${context}, blocked face ${face} returned ${faces[face][i]}`);
+        }
+        continue;
+      }
       if (expected === "neighbor") {
         assert.ok(filled[i] < .001 && open[i] > .999, context);
         continue;
@@ -205,7 +226,8 @@ const probe = `
     return vec4f(array<vec2f, 3>(vec2f(-1,-1), vec2f(-1,3), vec2f(3,-1))[i], 0, 1);
 }
 @fragment fn fs(@builtin(position) p: vec4f) -> @builtin(frag_depth) f32 {
-    return select(1.0, (1.0 - 0.1/2.0) / (1.0 - 0.1/10.0), p.x >= 192.0 && p.y < 576.0);
+    let xy = fract(p.xy / 128.0);
+    return select(1.0, (1.0 - 0.1/2.0) / (1.0 - 0.1/10.0), xy.x >= 0.5 && xy.y < 0.5);
 }
 @group(0) @binding(0) var atlas: texture_depth_2d;
 @group(0) @binding(1) var comparison: sampler_comparison;
@@ -249,14 +271,14 @@ async function run({ code, inputs }) {
     entries: [view, sampler, { buffer: args }, { buffer: out }].map((resource, binding) => ({ resource, binding })),
   });
   const results = [];
-  for (const depthClearValue of [.955, 1]) {
+  for (const [tile, depthClearValue] of [[4, .955], [4, 1], ...[0, 1, 2, 3, 4, 5].map(i => [i, 1])]) {
     const encoder = device.createCommandEncoder();
     const rp = encoder.beginRenderPass({
       colorAttachments: [],
       depthStencilAttachment: { view, depthLoadOp: "clear", depthClearValue, depthStoreOp: "store" },
     });
     rp.setPipeline(raster);
-    rp.setScissorRect(128, 512, 128, 128);
+    rp.setScissorRect(128 * (tile % 3), 384 + 128 * Math.floor(tile / 3), 128, 128);
     rp.draw(3);
     rp.end();
     const cp = encoder.beginComputePass();

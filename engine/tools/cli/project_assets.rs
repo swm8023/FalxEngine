@@ -485,6 +485,7 @@ pub fn build_boot_manifest_with_window(
         shaders: "shaders.fshader".to_owned(),
         lighting_path: Some(settings.lighting_path),
         shadow_map_size: Some(settings.shadow_map_size),
+        max_lights: settings.max_lights,
         default_font: manifest.default_font,
         scenes,
         ui_layouts,
@@ -634,6 +635,30 @@ mod tests {
         fileloader::mount::PakMount,
         filesystem::{MemoryFileSystem, ready},
     };
+
+    #[test]
+    fn light_budget_is_published_for_all_players() {
+        let project = DirectoryProject::new("LightBudget");
+        for (source, expected) in [("", 32), ("max_lights = 8", 8), ("max_lights = 16", 16)] {
+            let settings = RenderSettings::parse(source.as_bytes()).unwrap();
+            for target in [Target::Web, Target::Dx12, Target::Vulkan, Target::Android] {
+                let bytes = boot_manifest_json(
+                    target,
+                    &project.manifest,
+                    &settings,
+                    &project.registry,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["max_lights"], expected);
+                assert_eq!(
+                    BootManifest::parse_json(&bytes).unwrap().platform,
+                    target.name()
+                );
+            }
+        }
+    }
 
     #[test]
     fn deferred_package_strips_opaque_clip_but_keeps_transparent_and_fallback_programs() {

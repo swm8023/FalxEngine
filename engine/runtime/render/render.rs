@@ -9,6 +9,7 @@ mod frame;
 #[path = "graph/graph.rs"]
 pub mod graph;
 pub mod graphics;
+mod light_budget;
 #[path = "material/material.rs"]
 pub mod material;
 pub mod pbr;
@@ -88,6 +89,15 @@ pub struct RenderPipeline {
     pub id: PipelineId,
     pub clear: [f32; 4],
     pub shadow_map_size: u32,
+    /// Local lights per camera. The primary directional light has its own slot.
+    pub max_lights: u32,
+    // Native players clone pipelines into each frame sent to the render thread.
+    light_warnings: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Projects and packages without an explicit budget retain the old shader limit.
+pub const fn default_max_lights() -> u32 {
+    pbr::MAX_PUNCTUAL_LIGHTS as u32
 }
 
 impl RenderPipeline {
@@ -96,6 +106,8 @@ impl RenderPipeline {
             id,
             clear: [0.055, 0.072, 0.10, 1.0],
             shadow_map_size: 2048,
+            max_lights: default_max_lights(),
+            light_warnings: Default::default(),
         }
     }
 }
@@ -136,14 +148,8 @@ pub fn render_frame(
                 .get(&camera.target)
                 .ok_or_else(|| Error("RenderTarget missing".into()))?;
 
-            let lights = scene
-                .lights
-                .values()
-                .map(|l| pbr::PbrLight {
-                    model: l.model,
-                    data: l.data,
-                })
-                .collect();
+            // Surface shading, shadow layout and local fog must see the same ordered set.
+            let lights = pipeline.select_lights(camera, target, &scene.lights);
 
             frame.pbr_passes.push(pbr::PbrPass {
                 view_layers,

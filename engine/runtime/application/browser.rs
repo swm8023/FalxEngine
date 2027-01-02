@@ -52,7 +52,6 @@ struct StreamSession {
     lighting_path: Option<crate::render::LightingPath>,
     cloud_post_process: Option<crate::render::RenderQualitySettings>,
     required: std::collections::HashSet<AssetUid>,
-    shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
     inflight: Vec<(u64, u64, AssetUid, AssetFetchJob)>,
 }
@@ -318,11 +317,6 @@ impl BrowserState {
                         if stream.lighting_path.is_none() {
                             self.pbr.set_lighting_path(lp);
                         }
-                        if let Some(shadow_size) = stream.shadow_map_size {
-                            for pipeline in self.app.pipelines.values_mut() {
-                                pipeline.shadow_map_size = shadow_size;
-                            }
-                        }
                         stream.entry_scene_loaded = true;
                         self.status = 2;
                         self.error.clear();
@@ -343,11 +337,6 @@ impl BrowserState {
                         )?;
                         if stream.lighting_path.is_none() {
                             self.pbr.set_lighting_path(scene.lighting_path);
-                        }
-                        if let Some(shadow_size) = stream.shadow_map_size {
-                            for pipeline in self.app.pipelines.values_mut() {
-                                pipeline.shadow_map_size = shadow_size;
-                            }
                         }
                         stream.entry_scene_loaded = true;
                         self.status = 2;
@@ -774,6 +763,13 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
 
     with(|s| {
         s.app = Application::default();
+        // Both standalone scenes and partitioned maps use this application.
+        for pipeline in s.app.pipelines.values_mut() {
+            pipeline.max_lights = boot.max_lights;
+            if let Some(size) = boot.shadow_map_size {
+                pipeline.shadow_map_size = size;
+            }
+        }
         let mut ws = crate::window::WindowState::from_config(&win_cfg, &win_title);
         ws.physical_size = [s.width.max(1), s.height.max(1)];
         s.app.set_window_state(ws);
@@ -799,7 +795,6 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
             lighting_path: boot.lighting_path,
             cloud_post_process: boot.cloud.map(|c| c.post_process),
             required,
-            shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
             inflight: Vec::new(),
         });

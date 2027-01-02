@@ -423,6 +423,7 @@ pub fn editor_sync_backend() -> i32 {
             .collect();
         EDITOR.with(|e| -> Result<()> {
             let mut ed = e.borrow_mut();
+            let previous_limit = ed.project.settings.max_lights;
             if payload.partial {
                 let pending = ed.pending_file_sync();
                 let dirty = pending
@@ -458,12 +459,24 @@ pub fn editor_sync_backend() -> i32 {
                 for (path, content) in updated {
                     if path.ends_with(".mesh.toml") {
                         ed.project.registry.add_model(&path, content.as_bytes())?;
+                    } else if path == "settings/render.toml" {
+                        ed.project.settings =
+                            falx_build::project::RenderSettings::parse(content.as_bytes())?;
                     }
                     ed.project.set_file(path, content.into_bytes());
                 }
             }
             for path in &payload.acknowledge_files {
                 ed.acknowledge_file(path);
+            }
+            // Partial rescan and full project refresh can both change render.toml.
+            // Use the accepted settings, including any locally pending edits.
+            if ed.project.settings.max_lights != previous_limit {
+                runtime::with(|s| {
+                    for pipeline in s.app.pipelines.values_mut() {
+                        pipeline.max_lights = ed.project.settings.max_lights;
+                    }
+                });
             }
             Ok(())
         })?;
@@ -2205,6 +2218,56 @@ mod payload_tests {
     use super::*;
 
     #[test]
+    fn light_budget_reaches_editor_cameras_on_open_and_settings_refresh() {
+        use falx_runtime::scene::Light;
+        let project = DirectoryProject::new("LightBudget");
+        let input = |json: Value| {
+            let bytes = serde_json::to_vec(&json).unwrap();
+            runtime::with(|s| {
+                s.input_len = bytes.len();
+                s.input = bytes;
+            });
+        };
+        input(json!({
+            "project_id": "test", "revision": "1", "read_only": false,
+            "editor_startup_scene": project.manifest.entry_scene,
+            "settings": {
+                "registry": project.registry,
+                "files": {
+                    "project.toml": std::str::from_utf8(&project.files["project.toml"]).unwrap(),
+                    "settings/render.toml": "max_lights = 8",
+                },
+            },
+        }));
+        assert_eq!(editor_map_open(), 0);
+        runtime::with(|s| {
+            s.app
+                .load_scene_asset(&SceneAsset::default(), 320, 240)
+                .unwrap();
+            let world = s.app.worlds.get_mut(&WORLD_MAIN).unwrap();
+            for _ in 0..40 {
+                world.ecs.spawn(Light(LightData {
+                    kind: LightKind::Point,
+                    ..Default::default()
+                }));
+            }
+        });
+        let count = || runtime::with(|s| s.app.frame(0.).unwrap().pbr_passes[0].lights.len());
+        assert_eq!(count(), 8);
+        for (key, contents, expected) in [
+            ("files", "max_lights = 16", 16),
+            ("updated_files", "shadow_map_size = 512", 32),
+        ] {
+            input(json!({
+                "partial": true, "registry": AssetRegistry::default(),
+                (key): { "settings/render.toml": contents },
+            }));
+            assert_eq!(editor_sync_backend(), 0);
+            assert_eq!(count(), expected);
+        }
+    }
+
+    #[test]
     fn material_update_payload_distinguishes_plain_and_wrapped() {
         let uid = AssetUid::deterministic("mat", "test");
         let shader = AssetUid::deterministic("shader", "lit");
@@ -2551,6 +2614,7 @@ pub fn editor_map_open() -> i32 {
                 }
                 for pipeline in s.app.pipelines.values_mut() {
                     pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
+                    pipeline.max_lights = editor.project.settings.max_lights;
                 }
             });
             EDITOR.with(|e| *e.borrow_mut() = editor);

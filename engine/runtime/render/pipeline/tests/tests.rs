@@ -988,6 +988,60 @@ fn shadow_light_budget_is_stable_across_input_order_and_flicker() {
 }
 
 #[test]
+fn shadow_empty_atlas_is_one_texel_and_rebuilds_when_lights_return() {
+    let lib = shadow_clear_library();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let mut frame = Frame {
+        pbr_passes: vec![shadow_test_pass()],
+        ..Default::default()
+    };
+    let mut previous = None;
+    for (sun, point, size, redraw) in [
+        (false, false, [1, 1], true),
+        (false, false, [1, 1], false),
+        (false, true, [256, 426], true),
+        (false, true, [256, 426], false),
+        (false, false, [1, 1], true),
+        (true, false, [256, 256], true),
+        (true, true, [256, 426], true),
+        (false, false, [1, 1], true),
+    ] {
+        let pass = &mut frame.pbr_passes[0];
+        frame.number += 1;
+        pass.lights[0].data.cast_shadow = sun;
+        pass.lights[1].data.cast_shadow = point;
+        pass.shadow_map_size = if frame.number == 1 { 4096 } else { 256 };
+        let view = pass.view_key;
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        dev.validate_last_submission_bind_groups().unwrap();
+        let atlas = &renderer.atlases[&view];
+        assert_eq!(atlas.size(), size);
+        assert_eq!(atlas.had_draws, sun || point);
+        let key = atlas.persistent.texture.resource_key();
+        assert_eq!(previous.replace(key) != Some(key), redraw);
+        let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let texture = snap
+            .resources
+            .iter()
+            .find(|r| r.name == "ShadowAtlas")
+            .unwrap();
+        assert_eq!([texture.width, texture.height], size);
+        assert_eq!(
+            snap.passes
+                .iter()
+                .any(|p| p.name == "ShadowMap" && !p.is_culled),
+            redraw
+        );
+    }
+}
+
+#[test]
 fn spot_shadow_motion_and_cache_are_visible_in_the_render_graph() {
     use crate::fileloader::cooked::LightKind;
 

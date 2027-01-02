@@ -164,7 +164,7 @@ fn single_cone(light: &PackedPunctual) -> bool {
     // Beyond a 60 degree half-angle a single perspective page loses too much
     // resolution near the axis. The shader gets the decision via the scale sign.
     light.pos_kind[3] == LightKind::Spot as u8 as f32
-        && (0.5 - f32::EPSILON..=1.).contains(&light.cone_params[1])
+        && (std::f32::consts::FRAC_PI_3.cos()..=1.).contains(&light.cone_params[1])
 }
 
 fn grid(size: u32, lights: u32, faces: u32) -> (u32, u32, u32) {
@@ -370,6 +370,14 @@ impl Layout {
                 faces += if single_cone(light) { 1 } else { 6 };
             }
         }
+        // The shader binding is required even with no enabled projections.
+        // Keep the full top square whenever local lookups need its Y offset.
+        if !lights.shadow_enabled && faces == 0 {
+            return Self {
+                size: [1, 1],
+                pages: Vec::new(),
+            };
+        }
         let (columns, pitch, height) = grid(size, count, faces);
         let mut pages = Vec::with_capacity(faces as usize + 1);
         if lights.shadow_enabled {
@@ -511,6 +519,13 @@ impl Atlas {
         resources: &mut DrawResources,
     ) -> Result<(Self, Option<Update>)> {
         let mut layout = Layout::new(size, lights);
+        // No caster can affect the cleared fallback. Do not retain animated poses
+        // or invalidate it on movement while all light shadows are disabled.
+        let casters = if layout.pages.is_empty() {
+            Vec::new()
+        } else {
+            casters
+        };
         let desc = RgTextureDesc::d2(layout.size[0], layout.size[1], SHADOW_DEPTH);
         let previous = old.filter(|a| a.layout.size == layout.size);
         if let Some(old) = previous {
@@ -769,6 +784,37 @@ mod tests {
     }
 
     #[test]
+    fn shadow_cone_boundary_replaces_all_six_pages_even_at_the_same_atlas_size() {
+        let threshold = std::f32::consts::FRAC_PI_3;
+        let layout = |kind, outer, dir| {
+            let mut lights = with_sun(vec![shadow_light(kind, dir, outer)]);
+            lights.shadow_enabled = false;
+            let layout = Layout::new(256, &mut lights);
+            let light = &lights.punctual[0];
+            assert_eq!(light.color_intensity[3], 1.);
+            assert_eq!(light.area[2] < 0., layout.pages.len() == 1);
+            layout
+        };
+        let narrow = layout(LightKind::Spot, threshold.next_down(), Vec3::Y);
+        let edge = layout(LightKind::Spot, threshold, Vec3::Y);
+        let wide = layout(LightKind::Spot, threshold.next_up(), Vec3::Y);
+        let point = layout(LightKind::Point, 0., Vec3::NEG_Z);
+        assert_eq!(narrow.pages.len(), 1);
+        assert_eq!(edge.pages.len(), 1);
+        assert_eq!(edge.size, wide.size);
+        assert_eq!(wide.pages.len(), 6);
+        assert_eq!(
+            wide.pages.iter().map(|p| p.forward).collect::<Vec<_>>(),
+            CUBE_FACES
+        );
+        let update = |new: &Layout, old: &Layout| new.update_from(old, &[], &[], true);
+        assert_eq!(update(&wide, &edge), PageUpdate::Full);
+        assert_eq!(update(&edge, &wide), PageUpdate::Full);
+        assert_eq!(update(&wide, &point), PageUpdate::Reuse);
+        assert_eq!(update(&edge, &edge), PageUpdate::Reuse);
+    }
+
+    #[test]
     fn spot_shadows_share_the_atlas_with_points_and_wide_cones() {
         let mut lights = with_sun(vec![
             shadow_light(LightKind::Spot, -Vec3::Z, 0.6),
@@ -997,13 +1043,13 @@ mod tests {
         assert_eq!(update(&sun, &changed), PageUpdate::Full);
         assert_eq!(update(&changed, &sun), PageUpdate::Full);
 
-        // No common tile: even a same-size atlas must clear on the last
-        // sun's removal and redraw when it returns.
+        // Removing the last light leaves only a valid sampled depth binding.
         lights.punctual.clear();
         let sun_only = Layout::new(4096, &mut lights);
         lights.shadow_enabled = false;
         let empty = Layout::new(4096, &mut lights);
-        assert_eq!(empty.size, sun_only.size);
+        assert_eq!(sun_only.size, [4096, 4096]);
+        assert_eq!(empty.size, [1, 1]);
         assert_eq!(update(&empty, &sun_only), PageUpdate::Full);
         assert_eq!(update(&empty, &empty), PageUpdate::Reuse);
         assert_eq!(update(&sun_only, &empty), PageUpdate::Full);

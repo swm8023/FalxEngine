@@ -1,5 +1,5 @@
 pub use crate::legacy_v1_toml::MaterialToml;
-use falx_runtime::render::{LightingPath, RenderQualitySettings};
+use falx_runtime::render::{LightingPath, RenderQualitySettings, default_max_lights};
 use falx_runtime::residency::AssetBudgetConfig;
 use falx_runtime::rig::Interpolation;
 use falx_runtime::window::{WINDOW_SETTINGS_PATH, WindowConfig};
@@ -148,6 +148,8 @@ pub struct RenderSettings {
     pub post_process: RenderQualitySettings,
     #[serde(default = "default_shadow_map_size")]
     pub shadow_map_size: u32,
+    /// Local lights per camera, excluding its primary directional light.
+    /// Missing settings keep the pre-budget shader capacity for older projects.
     #[serde(default = "default_max_lights")]
     pub max_lights: u32,
     #[serde(default = "default_exposure")]
@@ -160,9 +162,6 @@ pub struct RenderSettings {
 
 fn default_shadow_map_size() -> u32 {
     2048
-}
-fn default_max_lights() -> u32 {
-    8
 }
 fn default_exposure() -> f32 {
     1.0
@@ -630,6 +629,25 @@ pub struct ShaderUidHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_budget_preserves_the_previous_effective_limit_when_omitted() {
+        assert_eq!(RenderSettings::default().max_lights, 32);
+        assert_eq!(
+            RenderSettings::parse(b"shadow_map_size = 512")
+                .unwrap()
+                .max_lights,
+            32
+        );
+        for limit in [1, 8, 16, 32] {
+            let bytes = format!("max_lights = {limit}");
+            let settings = RenderSettings::parse(bytes.as_bytes()).unwrap();
+            let saved = settings.to_toml_bytes().unwrap();
+            assert_eq!(RenderSettings::parse(&saved).unwrap().max_lights, limit);
+        }
+        assert!(RenderSettings::parse(b"max_lights = 0").is_err());
+        assert!(RenderSettings::parse(b"max_lights = 33").is_err());
+    }
 
     #[test]
     fn editing_post_process_preserves_unknown_sections_and_pak_groups() {

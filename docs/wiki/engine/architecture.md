@@ -223,6 +223,8 @@ BasePass 将 HDR `Emissive + BakedDiffuse + Unlit` 写入 `@location(0) SceneCol
 
 [LightTiles](../../../engine/assets/shaders/system/light_tiles.wesl) 每个 16×16 像素块计算两个 32 位掩码。不透明物体使用预深度覆盖的世界坐标包围盒，透明物体使用整块视锥，避免近处玻璃被背后的表面深度剔除。两张表共用一块存储缓冲，支持最多 32 盏局部灯。主方向光独立求值。视图没有局部灯时跳过分块计算。镜子和透镜使用各自的捕获矩阵，发散透镜近场和远场分别生成灯表。
 
+工程在 `settings/render.toml` 中用 [`max_lights`](../../../engine/tools/resource-build/project.rs) 限制每台相机的局部灯数量，取值 1–32。旧工程与旧启动清单省略此项时沿用 32。编辑器打开或刷新工程时读取配置，发布时[写入启动清单](../../../engine/tools/cli/project_assets.rs)。[相机选灯](../../../engine/runtime/render/light_budget.rs)在生成 `PbrPass` 前排除零能量局部灯。超限时先判断照射范围能否进入视锥，再按预计覆盖和强度排序，以稳定实体 ID 破除平局。闪烁相位不改变排名。表面、阴影和雾共用筛选结果。直接提交的 `PbrPass` 仍按 32 盏上限处理。
+
 [Lit](../../../engine/assets/shaders/surface/lit.wesl) 与自定义延迟着色器共用固定 5-MRT BasePass（`SceneColor` + 4×32-bit GBuffer）。四张 GBuffer 共占 16 B/px，计入 `SceneColor` 后主视图为 20 B/px，平面捕获与 HDR 格式回退时为 24 B/px。几何法线复用现有通道，无需增加附件或 RenderGraph Pass。拆出独立 `SsrFeature` 后，延迟光照阶段采样纹理槽由 16 槽降至 **15/16**（保留 1 槽余量），普通受光 Forward 材质可用贴图上限增至 **8 张**，`Unlit`/`CustomForward` 自动启用 Forward-Lite（0 引擎纹理）上限达 **14–16 张**。WebGPU 的 `target_pixel_byte_cost` 对五个 BasePass 附件各计 8 B/sample，设备需支持 `max_color_attachment_bytes_per_sample = 40`。旧的 6-RT `deferred_layered` / `tiled_lighting_layered` 变体和 15-bit ID 槽位编码已移除。
 
 | 目标 | 格式与字节 | 加载策略 | 通道布局与用途 |
@@ -262,7 +264,7 @@ RHI（`gpu::Device` / `WgpuDevice`）支持一等 `gpu::ShaderModule` 句柄（`
 
 ### 阴影图集与局部更新
 
-[阴影图集](../../../engine/runtime/render/features/shadow/shadow.rs)按 `view_key` 跨帧保留一张 `Depth32Float` 纹理。顶部方形区域留给方向光，下方排列局部阴影页。开启投影时，外半角不超过 60° 的聚光灯用一页，更宽的聚光灯和点光源各用六页。矩形灯不投实时阴影。
+[阴影图集](../../../engine/runtime/render/features/shadow/shadow.rs)按 `view_key` 跨帧保留一张 `Depth32Float` 纹理。方向光和局部灯均无投影页时仅分配 1 × 1 的占位纹理。有投影页时，顶部方形区域留给方向光，下方排列局部阴影页。开启投影时，外半角不超过 60° 的聚光灯用一页，更宽的聚光灯和点光源各用六页。矩形灯不投实时阴影。
 
 灯表顺序与物理页号分开维护。图集宽高、局部页边长和方向光页的有无均不变时，`retain_slots` 先为投影相同的灯保留原槽，再为新增或变化的投影分配空槽。六面投影优先取得连续六格，单页聚光灯随后填空。若空槽过于分散，整套分配回退到紧凑布局，再按实际槽位判定失效。采样应读灯表中的页号，不能从灯的排列顺序推算。
 
