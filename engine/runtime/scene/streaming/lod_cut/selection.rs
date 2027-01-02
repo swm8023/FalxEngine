@@ -666,8 +666,10 @@ pub(crate) fn queue_lod_demand(
     mut work: ResMut<BindingWork>,
     groups: Option<Res<GroupResidencyTable>>,
     lifecycle: Res<AssetLifecycleManager>,
+    descriptors: Option<Res<MeshDescriptors>>,
     nodes: Query<(
         &LodState,
+        Option<&MeshRenderer>,
         &LodLeases,
         Option<&HlodMember>,
         Option<&HlodProxy>,
@@ -685,7 +687,7 @@ pub(crate) fn queue_lod_demand(
         range,
     } in work.decisions.drain(..)
     {
-        let Ok((state, leases, member, rep, cache)) = nodes.get(entity) else {
+        let Ok((state, renderer, leases, member, rep, cache)) = nodes.get(entity) else {
             continue;
         };
         let inputs_dirty = work.refresh || work.changed_inputs.contains(entity);
@@ -736,6 +738,27 @@ pub(crate) fn queue_lod_demand(
                             PRIORITY_NORMAL
                         },
                     ));
+                }
+                // A newly mounted static range has no outgoing binding to keep.
+                // A sibling may already be resident (e.g. shared with another
+                // cell) even when both the anchor and entry are still absent.
+                // Do not request missing geometries outside the demand interval.
+                // The normal graph readiness check still owns material validity.
+                if state.active_lod().is_none()
+                    && !range.tiers.iter().any(|&i| ready(i))
+                    && let (Some(table), Some(renderer)) = (descriptors.as_deref(), renderer)
+                    && !table.geometry_only(renderer.handle())
+                    && let Some(model) = table.get(renderer.handle())
+                {
+                    for (tier, level) in model.levels.iter().enumerate() {
+                        let Ok(i) = u8::try_from(tier) else { break };
+                        if !range.tiers.contains(&i)
+                            && lifecycle.is_gpu_ready(level.geometry, ResourceKind::Mesh)
+                            && !ready(i)
+                        {
+                            desired.push((i, PRIORITY_LOW));
+                        }
+                    }
                 }
                 if range.tiers.iter().any(|&i| !ready(i))
                     && let Some(cache) = cache

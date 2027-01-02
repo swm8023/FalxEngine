@@ -394,6 +394,12 @@ fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
 
 #[test]
 fn driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive() {
+    for static_cell in [false, true] {
+        middle_tier_before_anchor(static_cell);
+    }
+}
+
+fn middle_tier_before_anchor(static_cell: bool) {
     use crate::render::{driven::SubmissionMode, sync::RenderScene};
     let mut w = World::new(WorldId(182));
     w.ecs.insert_resource(SubmissionMode::Gpu);
@@ -405,6 +411,9 @@ fn driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive() {
     upload(&store, &mut manager, "G1", 2);
     let e = w.ecs.spawn(crate::scene::Pose::default()).id();
     install_source_model(&mut w.ecs, e, &model, spec, None).unwrap();
+    if static_cell {
+        w.ecs.entity_mut(e).insert(CellMembership(CellId(3)));
+    }
     let mut scene = RenderScene::new(WorldId(182));
     let mut key = None;
     for (stage, ready) in [(0, vec![1]), (1, vec![1, 2]), (2, vec![0, 1, 2])] {

@@ -346,11 +346,13 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
 
-- [ ] **Step 1:** 从已推送的 `045351f` 开始。仅把源文件复制到既有验证目录。按 Task 8 的 `driven_scene`、`driven_verify::project` 入口，分离三路重复性和冻结后的差异点，保留关闭细筛与打开细筛的独立对照。诊断组不计入流水帧时。
+- [x] **Step 1:** 从已推送的 `045351f` 开始。仅把源文件复制到既有验证目录。按 Task 8 的 `driven_scene`、`driven_verify::project` 入口，分离三路重复性和冻结后的差异点，保留关闭细筛与打开细筛的独立对照。诊断组不计入流水帧时。
 - [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。
 - [ ] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
 
 **冻结诊断入口。** 在 Task 8 的实景命令上同时指定 `FALX_VERIFY_SMOKE=1` 与 `FALX_VERIFY_TRACE=1`。按 A、B、仅 Instance 的 C、含 Cluster 的 C、含 Cluster 与 Hi-Z 的 C 各自重复建相同输入并抓取主色、BaseColor、主深度和可采阴影。诊断像素按屏幕中心列出候选三角形，不能以 CPU 浮点交点代替实际遮挡结果。初始 DX12 College 各自重复均为零差异，后四路相对 A 主色依次为 4、6、12、12 像素，BaseColor 依次为 4、4、5、5，主深度逐位相同。保留失败结果继续定位。
+
+**四组初始重放。** 以 A 为参照，顺序为 A/A、A/B、A/仅实例、A/C、A/含 Hi-Z 的 C。主色像素差异为 College DX12 0/4/6/12/12、After the Rain DX12 0/0/0/4/4、College Vulkan 25/15/37/18/33、After the Rain Vulkan 56/60/53/60/58。Vulkan 的 B/B 和 C/C 也分别有 12/8、52/53 个差异像素，不能归因于 Cluster。所有可采主深度逐位一致。
 
 ### Task 10: 动态增量与合并计算
 
@@ -367,7 +369,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 11: 混合实例和兼容回归
 
 **Files:**
-- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/tools/shader-build/synthesize.rs`、`engine/assets/shaders/system/velocity.wesl`、`engine/assets/shaders/system/select_lod.wesl`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/scene_draw/object_storage.rs`
+- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/tools/shader-build/synthesize.rs`、`engine/assets/shaders/system/velocity.wesl`、`engine/assets/shaders/system/select_lod.wesl`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/scene_draw/object_storage.rs`、`engine/tools/shader-build/tests/indirect_gpu.rs`、`engine/tools/resource-build/import_fbx.rs`、`engine/tools/resource-build/hybrid_cache.rs`、`engine/runtime/scene/streaming/lod_cut/selection.rs`
 - Verify: `engine/launchers/web/Cargo.toml`、`engine/tools/render-depth.test.mjs`、`engine/runtime/render/driven.rs`
 
 **Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
@@ -379,6 +381,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **首次加载。** `cargo test --release --locked -p falx-runtime --lib -- scene::streaming::lod_cut render::sync` 通过 46 项，忽略 1 项。在 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 中，目标 0、入口 2 均未就绪，只有 1 可用时，修复前提取为 0 个实例。完整绑定作提取载体后，按 1、2、0 到达的三次提交均有同一实例，投影标记、材质和候选档可查。此处只覆盖流送到 RenderScene。
 
 **自动交接。** 原生 `driven_scene` 的 `DRIVEN_AUTO_TRANSFER` 在 Vulkan 上先复现 100→105 米自动转直绘时旧 1 错选 2。修复后 DX12 与 Vulkan 的 B/C 各跑 11 帧交替增删镜面，覆盖 100→105 和 111→105 以及双向转回后的上一实际档，主色三角形数不变。按相同视图、对象代际、模型、规则匹配。GPU 转兼容只异步复制当次需要的档号，映射期间保留上一提交。
+
+**静态段首载。** 在真实混合用例中确认 Cell 中两个成员均只得到未就绪的 0、2，已驻留的 1 在距离区间外。初次无绑定且区间没有已知可画档时补查模型的已驻留几何，其材质仍走原有依赖判定。上述 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 现同时覆盖无 Cell 和静态 Cell。相同命令通过 46 项，忽略 1 项。
 
 ### Task 12: 复跑批准稿验收
 
