@@ -241,6 +241,7 @@
   height: 26px;
 }
 
+.viewport-wrap .physics-overlay,
 .viewport-wrap .scene-overlay {
   pointer-events: none;
   position: absolute;
@@ -249,6 +250,7 @@
   height: 100%;
 }
 
+.viewport-wrap.vp-immersive .physics-overlay,
 .viewport-wrap.vp-immersive .scene-overlay {
   display: none;
 }

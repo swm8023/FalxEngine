@@ -2642,6 +2642,13 @@ pub fn editor_map_open() -> i32 {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum MapOperation {
     MainCamera,
+    PhysicsDebug {
+        aspect: f32,
+    },
+    PhysicsMesh {
+        entity: String,
+        wire: String,
+    },
     PlaceMesh {
         uid: AssetUid,
         position: [f32; 3],
@@ -2715,6 +2722,30 @@ pub fn editor_map_command() -> i32 {
         let world = streaming_world(app);
         let op: MapOperation = serde_json::from_slice(&input).map_err(|e| Error(e.to_string()))?;
         match op {
+            MapOperation::PhysicsDebug { aspect } => {
+                ensure(aspect.is_finite() && aspect > 0., "invalid viewport aspect")?;
+                let Some(pose) = app
+                    .camera_pose()
+                    .filter(|_| app.active_world == Some(world))
+                else {
+                    return Ok(Value::Null);
+                };
+                let vp = if world == WORLD_PLAY {
+                    pose.projection(aspect).view_projection()
+                } else {
+                    projection::view_projection(pose, aspect)
+                };
+                let Some(scene) = app.worlds.get(&world) else {
+                    return Ok(Value::Null);
+                };
+                return Ok(crate::service::physics_debug::snapshot(scene, vp));
+            }
+            MapOperation::PhysicsMesh { entity, wire } => {
+                let edges = app.worlds.get(&world).and_then(|scene| {
+                    crate::service::physics_debug::mesh_edges(scene, &entity, &wire)
+                });
+                return Ok(json!(edges));
+            }
             MapOperation::MainCamera => {
                 let scene = app
                     .worlds

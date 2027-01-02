@@ -12,6 +12,8 @@ FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载�
 
 [角色动画图与骨骼运行时](character-animation.md)从可生成的双角色样例开始，说明动画编译、ECS 装配、动作事件、根运动、IK 和双端工作台。
 
+[物理系统](physics.md)从斜坡和箱堆演示开始，介绍碰撞体、刚体、角色、固定步回调、分区和四端验证。
+
 [Windows 编辑器](native-editor.md)可连接同一工程服务器，使用本机 DX12 或 Vulkan 渲染，并通过 RenderDoc 抓帧。
 
 [混合光照与辐照度探针](irradiance-volumes.md)介绍如何给移动物体和缺少 Lightmap 的表面烘焙分布于空间中的反弹光，以及如何验证天光、实时直射和静态光照的叠加。

@@ -17,6 +17,7 @@ import {
 import { customizationRegistry } from "@/core/propertyRegistry";
 import { AddComponentPopover, type AddableComponentOption } from "./inspector/AddComponentPopover";
 import { isVolumeComponent, volumeComponent } from "@/core/volumeScene";
+import { BODY, COLLIDER, MOTOR, fitCollider, meshShape, physicsFields } from "@/core/physicsScene";
 import { VolumeInspector, useVolumeEdit } from "./inspector/VolumeInspector";
 import type { ComponentType, ComponentValue, SceneEntity } from "@/core/types";
 
@@ -55,6 +56,9 @@ const COMPONENT_COLORS: Record<string, string> = {
   "falx.lod": "var(--accent-text)",
   "falx.load_mode": "var(--info-text)",
   "falx.data_layers": "var(--kind-anim)",
+  [COLLIDER]: "var(--ok-text)",
+  [BODY]: "var(--accent-text)",
+  [MOTOR]: "var(--kind-anim)",
   [BEHAVIORS]: "var(--kind-shader)",
 };
 
@@ -105,6 +109,8 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
     .filter((t) => t.addable)
     .sort((a, b) => (a.meta?.order ?? 100) - (b.meta?.order ?? 100) || a.key.localeCompare(b.key));
   const attached = entity.components ?? {};
+  const model = bridge?.maps?.selected?.mesh_renderer?.model ??
+    (entity.mesh_renderer && snapshot.scene?.models?.[entity.mesh_renderer.mesh]) ?? undefined;
   const bindings = (attached[BEHAVIORS]?.bindings ?? []) as Binding[];
 
   const change = async (key: string, value: ComponentValue | null) => {
@@ -141,6 +147,16 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
     const [x, y, z] = entity.position;
     const first = (kind: string) => assets.find(a => !kind || a.kind === kind)?.uid;
     switch (type.key) {
+      // Let serde fill the physical defaults (mass, gravity, collision masks,
+      // etc.). Generic zero initialization would disable collision detection.
+      case COLLIDER:
+        return { value: fitCollider({}, model) ?? {} };
+      case BODY:
+      case MOTOR:
+      case "falx.physics_material":
+      case "falx.physics_material_ref":
+      case "falx.collision_source":
+        return { value: {} };
       case "falx.camera":
         return {
           value: {
@@ -324,7 +340,9 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         const item = attached[type.key] ?? {};
         const title = componentLabel(type);
         const customization = customizationRegistry.getCustomization("component", type.key);
-        const fields = componentToPropertyFields(type, item);
+        const motor = !!attached[MOTOR];
+        const fields = physicsFields(type.key, item, componentToPropertyFields(type, item), motor);
+        const fit = type.key === COLLIDER && fitCollider(item, model);
         if (type.key === "falx.baked_light_occluder") {
           // Reflected ranges validate scalars. These bounds apply to each axis
           // separately, down to the smallest positive value shown by the input.
@@ -367,6 +385,17 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
             headerActions={
               <>
                 {customization?.headerActions?.(customCtx)}
+                {type.key === COLLIDER && !motor && !meshShape(item.shape) && (
+                  <button
+                    type="button"
+                    className="btn ghost xs"
+                    disabled={disabled || !fit}
+                    title={fit ? "按模型局部包围盒设置尺寸和中心偏移" : "需要有有效包围盒的模型"}
+                    onClick={() => fit && change(COLLIDER, fit)}
+                  >
+                    适配模型
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn ghost xs icon-only"
@@ -380,6 +409,15 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
               </>
             }
           >
+            {type.key === COLLIDER && !disabled && (
+              <div className="comp-card-desc">
+                {motor
+                  ? "角色控制器提供实体胶囊。这里仅设置碰撞层和接触材质。"
+                  : meshShape(item.shape)
+                  ? "点线框表示模型包围盒。选择工具 (Q) 下拖动菱形可调整碰撞网格的中心偏移。"
+                  : "选择工具 (Q) 下拖动方块调整尺寸，拖动菱形移动中心。Shift 微调，Esc 取消。"}
+              </div>
+            )}
             {fields.length === 0 ? (
               <div className="comp-card-desc">
                 {type.meta?.description || "标记型组件，无附加可编辑字段。"}

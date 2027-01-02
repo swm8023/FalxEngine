@@ -264,6 +264,7 @@ export function SceneToolbar({
     ["grid", "参考网格"],
     ["lights", "灯光辅助"],
     ["cameras", "相机视锥"],
+    ["physics", "物理调试"],
     ["clean", "隐藏辅助 (G)"],
   ] as const;
 
@@ -407,7 +408,7 @@ export function SceneToolbar({
           ))}
         </ToolMenu>
 
-        <ToolMenu id="vt-display" label="视口显示" icon="eye" placement="bottom-end">
+        <ToolMenu id="vt-display" label="视口显示" icon="eye" active={s.physics && !s.clean} placement="bottom-end">
           {displays.map(([k, name]) => (
             <label key={k}>
               {name}

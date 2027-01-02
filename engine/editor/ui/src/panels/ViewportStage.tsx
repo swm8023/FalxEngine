@@ -11,7 +11,7 @@ import { isAnyOverlayOpen } from "@/core/layerStack";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
 import { Icon } from "@/components/Icon";
 import { useContextMenuStore } from "@/components/ContextMenu";
-import { ViewportOverlay } from "./ViewportOverlay";
+import { PhysicsDebugOverlay, ViewportOverlay } from "./ViewportOverlay";
 import { ViewportHud } from "./ViewportHud";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { PreviewViews } from "./PreviewViews";
@@ -488,6 +488,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           <canvas id="viewport" tabIndex={0} ref={canvasRef} className="viewport-canvas"
             data-flying={!!navigating} data-scene={sceneNavigation} data-play-status={playStatus}
             data-render-scale={renderScale} aria-label={animation ? "角色动画预览" : activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
+          {sceneNavigation && bridge?.maps && <PhysicsDebugOverlay maps={bridge.maps} />}
           {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           {animation && animationViewport && animationViewport.overlay && (
             <ViewportGizmoOverlay

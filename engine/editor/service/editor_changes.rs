@@ -1507,6 +1507,85 @@ mod tests {
     }
 
     #[test]
+    fn physics_drag_cancel_and_model_fit_preserve_the_play_patch_and_undo_once() {
+        use falx_runtime::{
+            fileloader::ecs_asset::PersistentId,
+            physics::{Collider, RigidBody},
+        };
+        let id = WorldId(1);
+        let map = AssetUid::generate(52, 991);
+        let mut app = Application::default();
+        let mut world = World::new(id);
+        world.set_root_scene_uid(map);
+        let original = Collider {
+            mask: 0x8000_0000,
+            sensor: true,
+            ..Default::default()
+        };
+        let e = world
+            .ecs
+            .spawn((
+                PersistentId(7),
+                Pose::default(),
+                original,
+                RigidBody::default(),
+            ))
+            .id();
+        world.source_id_to_entity.insert(7, e);
+        app.worlds.insert(id, world);
+        let mut tx = EditorChanges::attach(
+            &app,
+            id,
+            MapRequest {
+                project_id: "physics".into(),
+                revision: "r".into(),
+                map,
+                platform: CookPlatform::Web,
+                purpose: Purpose::Edit,
+                patches: vec![],
+            },
+            false,
+        )
+        .unwrap();
+        let change = |tx: &mut EditorChanges, app: &mut Application, x: f32, commit| {
+            tx.component(app, vec![7], "falx.collider", commit, |value| {
+                let data = value.as_mut().unwrap();
+                data["size"] = json!([x, 2, 3]);
+                data["offset"] = json!([0, x, 0]);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let read = |app: &Application| *app.worlds[&id].ecs.get::<Collider>(e).unwrap();
+        change(&mut tx, &mut app, 3., false);
+        assert_eq!(read(&app).offset[1], 3.);
+        tx.cancel(&mut app).unwrap();
+        assert_eq!(read(&app), original);
+        assert!(!tx.dirty());
+        assert_eq!(tx.undo_len(), 0);
+        change(&mut tx, &mut app, 4., false);
+        change(&mut tx, &mut app, 5., false);
+        change(&mut tx, &mut app, 5., true);
+        assert_eq!(tx.undo_len(), 1);
+        let fit = read(&app);
+        assert_eq!(fit.size, [5., 2., 3.]);
+        assert_eq!(fit.offset, [0., 5., 0.]);
+        assert!(fit.sensor && fit.mask == original.mask);
+        let play = tx.play_request().unwrap();
+        let fields = play.patches[0].after.as_ref().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(
+            fields["falx.collider"].as_ref().unwrap()["mask"],
+            original.mask
+        );
+        tx.undo(&mut app).unwrap();
+        assert_eq!(read(&app), original);
+        assert!(!tx.dirty());
+        tx.redo(&mut app).unwrap();
+        assert_eq!(read(&app), fit);
+    }
+
+    #[test]
     fn attachment_patches_preserve_renderer_and_each_other_in_play_and_undo() {
         use falx_runtime::{
             fileloader::ecs_asset::PersistentId,

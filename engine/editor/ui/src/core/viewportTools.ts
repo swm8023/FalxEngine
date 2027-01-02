@@ -18,6 +18,7 @@ export const useViewportTools = create(() => ({
   outline: true,
   lights: true,
   cameras: true,
+  physics: false,
   clean: false,
   preview: null as PoseEdit | null,
 }));

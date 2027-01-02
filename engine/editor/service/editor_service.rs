@@ -1,6 +1,7 @@
 pub mod animation_graph;
 pub mod editor_changes;
 pub mod map_session;
+pub mod physics_debug;
 mod scene_change;
 mod streaming_commands;
 pub mod volume;

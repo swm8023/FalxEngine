@@ -10,6 +10,7 @@ export interface Selected {
   transform?: { translation: Vector; rotation: Vector; scale: Vector };
   visible: boolean | null;
   mesh_renderer: MeshProjection | null;
+  physics_wire?: string | null;
 }
 interface RequestSpec { path: string; method: string; body?: unknown }
 interface Ticket extends RequestSpec { ticket: number }

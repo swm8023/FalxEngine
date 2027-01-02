@@ -35,6 +35,9 @@ import type { SceneEntity } from "./types";
 import { volumeGesture } from "./volumeScene";
 import { resizeVolume, type VolumeHandle } from "./sceneTools/volumeGuide";
 import { readVolumeOverlay, drawVolumeOverlay, type VolumeOverlay } from "./sceneTools/volumeOverlay";
+import { COLLIDER, MOTOR, localBounds } from "./physicsScene";
+import { drawPhysicsGuide, physicsGesture, physicsGuide, type PhysicsHandle } from "./sceneTools/physicsGuide";
+import { wireReader } from "./sceneTools/physicsDebug";
 
 const tools = useViewportTools.getState;
 const editor = useEditorStore.getState;
@@ -158,13 +161,16 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
   let start: Point | null = null;
   let overlay: VolumeOverlay | undefined, volumeDue = 0;
   let sizes: VolumeHandle[] = [];
-  let resizing: {
-    pointer: number; start: Point; handle: VolumeHandle;
-    initial: VolumeOverlay; gesture: ReturnType<typeof volumeGesture>;
-  } | null = null;
+  let physics: PhysicsHandle[] = [];
+  let resizing: ({ pointer: number; start: Point; id: number } & (
+    | { kind: "volume"; handle: VolumeHandle; initial: VolumeOverlay; gesture: ReturnType<typeof volumeGesture> }
+    | { kind: "physics"; gesture: ReturnType<typeof physicsGesture> }
+  )) | null = null;
   let committing = false;
-  const sizeAt = (p: Point) => !committing && !tools().clean && !tools().tool &&
-    !editor().isReadOnly && sizes.find(h => distance(h.point, p) <= 8);
+  const canResize = () => !committing && !tools().clean && !tools().tool &&
+    !editor().isReadOnly && editor().playStatus === "editing";
+  const sizeAt = (p: Point) => canResize() && sizes.find(h => distance(h.point, p) <= 8);
+  const physicsAt = (p: Point) => canResize() && physics.find(h => distance(h.point, p) <= 8);
   const markers = new Map<number, Point>();
   const aspect = () => canvas.clientWidth / Math.max(1, canvas.clientHeight);
   const point = (e: PointerEvent): Point => {
@@ -307,6 +313,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     ctx.clearRect(0, 0, w, h);
     markers.clear();
     sizes = [];
+    physics = [];
     gizmo = null;
     if (!view.length) return;
     // Keep the configured guides visible while the camera owns input.
@@ -347,6 +354,19 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         }
         if (overlay) sizes = drawVolumeOverlay(ctx, screen, overlay,
           !!selected && !t.tool && !state.isReadOnly && selected.id === overlay.geometry?.path[0] && path?.length === 1);
+      }
+      if (selected?.visible && data.length >= 32 && state.playStatus === "editing") {
+        const key = selected.components?.[MOTOR] ? MOTOR : COLLIDER;
+        const component = selected.components?.[key];
+        if (component) {
+          const row = bridge.maps?.selected;
+          const bounds = selected.components?.["falx.collision_source"]?.mesh
+            ? undefined : row?.mesh_renderer?.model ?? localBounds(data);
+          const edges = row?.physics_wire && bridge.maps
+            ? wireReader(bridge.maps)(row.row.entity, row.physics_wire) : undefined;
+          const guide = physicsGuide(key, component, data.subarray(16, 32), bounds, edges);
+          if (guide) physics.push(...drawPhysicsGuide(ctx, screen, guide, true, canResize()));
+        }
       }
       for (const entity of entities) {
         if (!((entity.light && t.lights) || (entity.camera && t.cameras))) continue;
@@ -390,6 +410,14 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       if (canvas.hasPointerCapture(d.pointer)) canvas.releasePointerCapture(d.pointer);
       canvas.style.cursor = "";
       if (restore) {
+        if (d.kind === "physics") {
+          try {
+            d.gesture.finish(commit);
+            editor().syncFromBridge();
+          } catch (error) { report(error); }
+          refresh();
+          return;
+        }
         committing = true;
         void d.gesture.finish(commit).catch(report).finally(() => {
           committing = false;
@@ -432,9 +460,20 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       const p = point(e);
       ++clickVersion;
       start = p;
+      const shape = physicsAt(p);
+      if (shape && selected && editor().selectedEntityId === selected.id) {
+        resizing = { kind: "physics", pointer: e.pointerId, start: p, id: selected.id,
+          gesture: physicsGesture(bridge, selected.id, shape) };
+        canvas.setPointerCapture(e.pointerId);
+        canvas.style.cursor = "grabbing";
+        pointer = null;
+        e.preventDefault();
+        return;
+      }
       const size = sizeAt(p);
       if (size && overlay?.geometry && bridge.volume && editor().selectedEntityId === overlay.geometry.path[0]) {
-        resizing = { pointer: e.pointerId, start: p, handle: size, initial: overlay, gesture: volumeGesture(bridge.volume) };
+        resizing = { kind: "volume", id: overlay.geometry.path[0], pointer: e.pointerId, start: p,
+          handle: size, initial: overlay, gesture: volumeGesture(bridge.volume) };
         canvas.setPointerCapture(e.pointerId);
         canvas.style.cursor = "grabbing";
         pointer = null;
@@ -470,6 +509,18 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       if (resizing) {
         const d = resizing;
         if (d.pointer !== e.pointerId) return;
+        if (d.kind === "physics") {
+          const k = e.shiftKey ? 0.1 : 1;
+          try {
+            d.gesture.preview([(p[0] - d.start[0]) * k, (p[1] - d.start[1]) * k],
+              tools().snap && !e.shiftKey ? tools().moveStep : 0);
+            refresh();
+          } catch (error) {
+            report(error);
+            finish(false);
+          }
+          return;
+        }
         const [dx, dy] = d.handle.delta;
         const metres = ((p[0] - d.start[0]) * dx + (p[1] - d.start[1]) * dy) * (e.shiftKey ? .1 : 1);
         const edit = resizeVolume(d.initial.geometry!, d.initial.local, d.handle, metres);
@@ -500,7 +551,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         hover = 0;
         refresh();
       }
-      const grab = handle !== null || sizeAt(p);
+      const grab = handle !== null || physicsAt(p) || sizeAt(p);
       canvas.style.cursor = grab ? "grab" : "";
       pointer = grab || tools().clean ? null : p;
     },
@@ -577,7 +628,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     if (drag && (replaced || next.activeTabId !== prev.activeTabId || next.selectedEntityId !== drag.item.id))
       finish(false, !replaced);
     if (resizing && (replaced || next.activeTabId !== prev.activeTabId || next.playStatus !== "editing" ||
-      next.selectedEntityId !== resizing.initial.geometry?.path[0]))
+      next.selectedEntityId !== resizing.id || next.isReadOnly))
       finish(false, !replaced);
     if (next.snapshot !== prev.snapshot || next.selectedEntityId !== prev.selectedEntityId) volumeDue = 0;
     if (next.snapshot !== prev.snapshot) outlines.clear();

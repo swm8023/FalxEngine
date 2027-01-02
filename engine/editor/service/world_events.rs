@@ -336,6 +336,7 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         "source_map":owner,
         "components":components,
         "transform":w.ecs.get::<Pose>(e),
+        "physics_wire":super::physics_debug::wire_key(w, e),
         "visible":w.ecs.get::<Visibility>(e).map(|v|v.0),
         "mesh_renderer":renderer_view(w,e)?
     }))
