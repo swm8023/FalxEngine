@@ -7,7 +7,7 @@ use crate::foundation::{
     binary::{Reader, Writer},
     ensure,
 };
-use crate::render::LightingPath;
+use crate::render::{LightingPath, SunCascades};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -844,6 +844,8 @@ pub struct BootManifest {
     pub lighting_path: Option<LightingPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_map_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "SunCascades::is_default")]
+    pub sun_cascades: SunCascades,
     #[serde(
         default = "crate::render::default_max_lights",
         deserialize_with = "read_max_lights"
@@ -987,6 +989,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sun_cascades_boot_v2_defaults_and_single_level_parameters() {
+        let mut json = serde_json::json!({
+            "version": 2,
+            "entry_scene": AssetUid::deterministic("test", "sun"),
+        });
+        let parse =
+            |v: &serde_json::Value| BootManifest::parse_json(&serde_json::to_vec(v).unwrap());
+        let legacy = parse(&json).unwrap();
+        let default = SunCascades {
+            count: 1,
+            distance: 100.,
+            overlap: 0.1,
+        };
+        assert_eq!(legacy.sun_cascades, default);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("sun_cascades")
+                .is_none()
+        );
+        for (table, expected) in [
+            (serde_json::json!({}), default),
+            (
+                serde_json::json!({"count": 2}),
+                SunCascades {
+                    count: 2,
+                    ..default
+                },
+            ),
+            (
+                serde_json::json!({"distance": 1e-44, "overlap": 0}),
+                SunCascades {
+                    distance: 1e-44,
+                    overlap: 0.,
+                    ..default
+                },
+            ),
+            (
+                serde_json::json!({"count": 4, "distance": 3.4028235e38, "overlap": 0.5}),
+                SunCascades {
+                    count: 4,
+                    distance: f32::MAX,
+                    overlap: 0.5,
+                },
+            ),
+        ] {
+            json["sun_cascades"] = table;
+            let boot = parse(&json).unwrap();
+            assert_eq!(boot.sun_cascades, expected);
+            let saved = boot.to_json_bytes().unwrap();
+            assert_eq!(BootManifest::parse_json(&saved).unwrap(), boot);
+            assert!(
+                !String::from_utf8(saved)
+                    .unwrap()
+                    .contains("max_atlas_bytes")
+            );
+        }
+    }
+
+    #[test]
+    fn sun_cascades_reject_invalid_boot_and_manually_constructed_requests() {
+        let mut json = serde_json::json!({
+            "version": 2,
+            "entry_scene": AssetUid::deterministic("test", "sun"),
+        });
+        let mut boot: BootManifest = serde_json::from_value(json.clone()).unwrap();
+        for table in serde_json::json!([
+            null, [], [4, 100, 0.1], 2, {"count": null}, {"count": 0}, {"count": 3},
+            {"count": 2.5}, {"count": "4"}, {"distance": null}, {"distance": -1},
+            {"distance": 0}, {"distance": 1e-60}, {"distance": 1e60}, {"overlap": null},
+            {"overlap": -1e-60}, {"overlap": 0.500000001}
+        ])
+        .as_array()
+        .unwrap()
+        {
+            json["sun_cascades"] = table.clone();
+            let bytes = serde_json::to_vec(&json).unwrap();
+            assert!(BootManifest::parse_json(&bytes).is_err(), "{table}");
+            assert!(
+                serde_json::from_slice::<BootManifest>(&bytes).is_err(),
+                "{table}"
+            );
+        }
+        let mut renderer = crate::render::pbr::PbrRenderer::default();
+        for (count, distance, overlap) in [
+            (3, 100., 0.1),
+            (2, 0., 0.),
+            (1, -1., 0.5),
+            (4, f32::INFINITY, 0.1),
+            (2, f32::NAN, 0.),
+            (1, 100., f32::NAN),
+            (4, 100., 0.51),
+        ] {
+            boot.sun_cascades = SunCascades {
+                count,
+                distance,
+                overlap,
+            };
+            let err = boot.sun_cascades.validate().unwrap_err();
+            assert!(boot.to_json_bytes().is_err());
+            assert_eq!(
+                renderer
+                    .set_sun_cascades(count, distance, overlap)
+                    .unwrap_err()
+                    .0,
+                err.0
+            );
+        }
+    }
+
+    #[test]
     fn light_budget_validates_explicit_limits_but_accepts_legacy_boot_json() {
         let mut json = serde_json::json!({
             "version": BOOT_MANIFEST_VERSION,
@@ -1091,6 +1204,7 @@ mod tests {
             shaders: "shaders.fshader".into(),
             lighting_path: Some(LightingPath::Deferred),
             shadow_map_size: Some(2048),
+            sun_cascades: SunCascades::default(),
             max_lights: 16,
             default_font: Some(font_uid),
             scenes,

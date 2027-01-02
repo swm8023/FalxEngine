@@ -106,13 +106,12 @@ impl PbrRenderer {
     /// fraction of each interval, including the final fade to unshadowed.
     /// A legacy receiver or atlas limit may reduce the actual level count.
     pub fn set_sun_cascades(&mut self, count: u8, distance: f32, overlap: f32) -> Result<()> {
-        if !matches!(count, 1 | 2 | 4)
-            || !distance.is_finite()
-            || distance <= 0.
-            || !(0.0..=0.5).contains(&overlap)
-        {
-            return Err(Error("sun cascades require 1, 2 or 4 levels, positive finite distance and overlap in [0, 0.5]".into()));
+        crate::render::SunCascades {
+            count,
+            distance,
+            overlap,
         }
+        .validate()?;
         let settings = shadow::CascadeSettings {
             count,
             distance,

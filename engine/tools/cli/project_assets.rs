@@ -344,6 +344,7 @@ pub fn build_paks_from_store(
     registry: &AssetRegistry,
     target: Target,
 ) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibraryV2)> {
+    settings.sun_cascades.validate()?;
     let library = project_shader_library_v2_from_store(
         root,
         store,
@@ -401,6 +402,7 @@ pub fn export_assets(
             binding: None,
         });
     };
+    settings.sun_cascades.validate()?;
     let library = ShaderLibraryV2::default();
     let paks = BTreeMap::new();
     let boot_json = serde_json::to_vec(&crate::release::ticket(project, target)?)?;
@@ -449,6 +451,7 @@ pub fn build_boot_manifest_with_window(
     registry: &AssetRegistry,
     paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BootManifest> {
+    settings.sun_cascades.validate()?;
     let mut included = BTreeSet::new();
     for bytes in paks.values() {
         included.extend(falx_runtime::fileloader::mount::packaged_paths(bytes)?.into_values());
@@ -485,6 +488,7 @@ pub fn build_boot_manifest_with_window(
         shaders: "shaders.fshader".to_owned(),
         lighting_path: Some(settings.lighting_path),
         shadow_map_size: Some(settings.shadow_map_size),
+        sun_cascades: settings.sun_cascades,
         max_lights: settings.max_lights,
         default_font: manifest.default_font,
         scenes,
@@ -634,7 +638,35 @@ mod tests {
     use falx_runtime::{
         fileloader::mount::PakMount,
         filesystem::{MemoryFileSystem, ready},
+        render::SunCascades,
     };
+
+    #[test]
+    fn sun_cascades_default_project_and_invalid_manual_publication() {
+        let project = DirectoryProject::new("Cascades");
+        let mut settings = RenderSettings::parse(&project.files["settings/render.toml"]).unwrap();
+        assert_eq!(settings.sun_cascades, SunCascades::default());
+        let boot = |settings: &RenderSettings| {
+            build_boot_manifest(
+                Target::Web,
+                &project.manifest,
+                settings,
+                &project.registry,
+                &BTreeMap::new(),
+            )
+        };
+        let old = serde_json::to_value(boot(&settings).unwrap()).unwrap();
+        assert_eq!(old["version"], 2);
+        assert!(old.get("sun_cascades").is_none());
+        for (count, distance, overlap) in [(3, 100., 0.), (1, f32::INFINITY, 0.), (4, 80., 0.6)] {
+            settings.sun_cascades = SunCascades {
+                count,
+                distance,
+                overlap,
+            };
+            assert!(boot(&settings).is_err());
+        }
+    }
 
     #[test]
     fn light_budget_is_published_for_all_players() {

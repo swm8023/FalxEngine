@@ -250,6 +250,161 @@ fn release_map(
 }
 
 #[cfg(test)]
+mod sun_cascade_tests {
+    use super::*;
+    use falx_build::{pak::build_paks_v3_from_store, project::SceneToml};
+    use falx_editor::project::encode_stored_zip;
+    use falx_runtime::render::SunCascades;
+    use ring::signature::Ed25519KeyPair;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sun_cascades_directory_zip_and_cached_publications() {
+        let base = crate::workspace_root().join("build/verification");
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!("render-csm-publish-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let disk = scratch.0.join("project");
+        let zip = scratch.0.join("project.zip");
+        let deploy = scratch.0.join("cloud");
+        fs::create_dir_all(disk.join("assets")).unwrap();
+        fs::create_dir(disk.join("settings")).unwrap();
+        let uid = AssetUid::deterministic("test", "cascades");
+        let manifest = format!("name='Sun'\nentry_scene='{uid}'");
+        let scene = SceneToml::new(uid, "Sun".into(), vec![])
+            .to_toml_bytes()
+            .unwrap();
+        let sources = [
+            ("project.toml", manifest.as_bytes()),
+            ("assets/sun.scene.toml", scene.as_slice()),
+        ];
+        for (path, bytes) in sources {
+            fs::write(disk.join(path), bytes).unwrap();
+        }
+        let write = |settings: Option<&[u8]>| {
+            let mut files = sources.to_vec();
+            if let Some(bytes) = settings {
+                files.push(("settings/render.toml", bytes));
+                fs::write(disk.join("settings/render.toml"), bytes).unwrap();
+            }
+            fs::write(&zip, encode_stored_zip(&files)).unwrap();
+        };
+        let key = Ed25519KeyPair::from_seed_unchecked(&[41; 32]).unwrap();
+        let mut baselines = BTreeMap::new();
+        for (source, count, distance, overlap) in [
+            (None, 1, 100., 0.1),
+            (
+                Some("[sun_cascades]\ncount=4\ndistance=235.25\noverlap=0.5"),
+                4,
+                235.25,
+                0.5,
+            ),
+            (Some("[sun_cascades]\ncount=2"), 2, 100., 0.1),
+            (Some("[sun_cascades]\ndistance=45\noverlap=0"), 1, 45., 0.),
+            (Some("max_lights = 32"), 1, 100., 0.1),
+        ] {
+            write(source.map(str::as_bytes));
+            let project = project_assets::load_project_store(&disk).unwrap();
+            let archived = project_assets::load_project_store(&zip).unwrap();
+            let settings = &project.settings;
+            let expected = SunCascades {
+                count,
+                distance,
+                overlap,
+            };
+            assert_eq!(settings.sun_cascades, expected);
+            assert_eq!(archived.settings, *settings);
+            for target in [Target::Web, Target::Dx12, Target::Vulkan, Target::Android] {
+                let store = project.store.as_ref();
+                let registry = &project.registry;
+                let paks = build_paks_v3_from_store(
+                    store,
+                    registry,
+                    &[uid],
+                    target.package_id(),
+                    settings,
+                    None,
+                )
+                .unwrap();
+                let bytes = project_assets::boot_manifest_json(
+                    target,
+                    &project.manifest,
+                    settings,
+                    registry,
+                    &paks,
+                )
+                .unwrap();
+                let local = BootManifest::parse_json(&bytes).unwrap();
+                assert_eq!(local.version, 2);
+                assert_eq!(local.platform, target.name());
+                assert_eq!(local.sun_cascades, expected);
+                assert!(local.world_manifests.contains_key(&uid));
+                assert_eq!(local.paks, ["game.fpak"]);
+
+                let ticket = Ticket {
+                    protocol: release::PROTOCOL,
+                    project: "Sun".into(),
+                    target: target.name().into(),
+                    cooker: COOKER_VERSION,
+                    key: key.public_key().as_ref().to_vec(),
+                };
+                let (boot, assets) = publish_assets(
+                    &deploy,
+                    target,
+                    store,
+                    &project.manifest,
+                    settings,
+                    registry,
+                    &ticket,
+                )
+                .unwrap();
+                assert_eq!(boot.sun_cascades, expected);
+                assert_eq!(boot.world_manifests, local.world_manifests);
+                // CSM travels only in boot. Compare real packages and cloud objects
+                // after changing just render.toml in the same warm disk workspace.
+                let products = (release::digest(&paks["game.fpak"]), &assets);
+                if let Some((hash, objects)) = baselines.get(target.name()) {
+                    assert_eq!(&products.0, hash);
+                    assert_eq!(products.1, objects);
+                    let mut cooker = DiskCooker::new(store, registry);
+                    cooker.cook_uid(uid, target.cook_platform()).unwrap();
+                    assert_eq!(cooker.stats.cache_hits, 1);
+                } else {
+                    baselines.insert(target.name(), (products.0, assets.clone()));
+                }
+                // Only the boot and asset closure are under test. Use fixture
+                // descriptors for the two platform binaries, without building them.
+                let release = Manifest {
+                    protocol: release::PROTOCOL,
+                    abi: release::GAMEPLAY_ABI,
+                    boot,
+                    shaders: assets[&uid].clone(),
+                    gameplay: assets[&uid].clone(),
+                    assets,
+                };
+                let signed = release.sign(&key).unwrap();
+                let verified = ticket.verify(&signed).unwrap();
+                assert_eq!(verified.boot.sun_cascades, expected);
+                let mut invalid = serde_json::to_value(&release).unwrap();
+                invalid["boot"]["sun_cascades"] = serde_json::json!({"distance": 1e-60});
+                assert!(serde_json::from_value::<Manifest>(invalid).is_err());
+            }
+        }
+        write(Some(b"[sun_cascades]\ncount=3"));
+        for path in [&disk, &zip] {
+            assert!(project_assets::load_project_store(path).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
 mod volume_tests {
     use super::*;
     use falx_build::{

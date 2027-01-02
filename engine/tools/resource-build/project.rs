@@ -1,5 +1,5 @@
 pub use crate::legacy_v1_toml::MaterialToml;
-use falx_runtime::render::{LightingPath, RenderQualitySettings, default_max_lights};
+use falx_runtime::render::{LightingPath, RenderQualitySettings, SunCascades, default_max_lights};
 use falx_runtime::residency::AssetBudgetConfig;
 use falx_runtime::rig::Interpolation;
 use falx_runtime::window::{WINDOW_SETTINGS_PATH, WindowConfig};
@@ -148,6 +148,9 @@ pub struct RenderSettings {
     pub post_process: RenderQualitySettings,
     #[serde(default = "default_shadow_map_size")]
     pub shadow_map_size: u32,
+    /// Published in boot.json so a settings-only change reuses cached scenes and maps.
+    #[serde(default, skip_serializing_if = "SunCascades::is_default")]
+    pub sun_cascades: SunCascades,
     /// Local lights per camera, excluding its primary directional light.
     /// Missing settings keep the pre-budget shader capacity for older projects.
     #[serde(default = "default_max_lights")]
@@ -173,6 +176,7 @@ impl Default for RenderSettings {
             lighting_path: LightingPath::default(),
             post_process: RenderQualitySettings::default(),
             shadow_map_size: default_shadow_map_size(),
+            sun_cascades: SunCascades::default(),
             max_lights: default_max_lights(),
             default_exposure: default_exposure(),
             pak_groups: BTreeMap::new(),
@@ -237,6 +241,32 @@ impl RenderSettings {
                 "lighting_path".into(),
                 toml::Value::String(self.lighting_path.as_str().into()),
             );
+        }
+        Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
+    }
+
+    /// Patch just the three owned keys. Retain extensions even when resetting
+    /// every known key, and keep all other tables in their original TOML types.
+    pub fn with_sun_cascades_bytes(&self, original: Option<&[u8]>) -> Result<Vec<u8>> {
+        let Some(bytes) = original else {
+            return self.to_toml_bytes();
+        };
+        let patch =
+            falx_runtime::fileloader::ecs_asset::prune_serde_defaults(&self.sun_cascades, &[])?;
+        Self::parse(bytes)?;
+        let mut table: toml::Table =
+            toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        let section = table
+            .entry("sun_cascades")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| Error("settings/render.toml: expected a sun_cascades table".into()))?;
+        for key in ["count", "distance", "overlap"] {
+            section.remove(key);
+        }
+        section.extend(crate::compact_toml::json_to_toml_table(&patch)?);
+        if section.is_empty() {
+            table.remove("sun_cascades");
         }
         Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
     }
@@ -629,6 +659,142 @@ pub struct ShaderUidHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sun_cascades_defaults_partial_tables_and_f32_boundaries() {
+        let defaults = RenderSettings::default();
+        assert!(defaults.to_toml_bytes().unwrap().is_empty());
+        for input in [
+            "",
+            "shadow_map_size = 512",
+            "[sun_cascades]",
+            "sun_cascades = {}",
+        ] {
+            let settings = RenderSettings::parse(input.as_bytes()).unwrap();
+            assert_eq!(settings.sun_cascades, SunCascades::default());
+        }
+        for (text, count, distance, overlap) in [
+            ("count = 2", 2, 100., 0.1),
+            ("distance = 123.625", 1, 123.625, 0.1),
+            ("distance = 100\noverlap = 0", 1, 100., 0.),
+            ("count = 4\ndistance = 1e-44\noverlap = 0.5", 4, 1e-44, 0.5),
+            ("distance = 3.4028235e38", 1, f32::MAX, 0.1),
+        ] {
+            let source = format!("[sun_cascades]\n{text}");
+            let settings = RenderSettings::parse(source.as_bytes()).unwrap();
+            assert_eq!(
+                settings.sun_cascades,
+                SunCascades {
+                    count,
+                    distance,
+                    overlap
+                }
+            );
+            for original in [None, Some(b"".as_slice())] {
+                let saved = settings.with_sun_cascades_bytes(original).unwrap();
+                assert_eq!(RenderSettings::parse(&saved).unwrap(), settings);
+                let mut reset = settings.clone();
+                reset.sun_cascades = SunCascades::default();
+                assert!(
+                    reset
+                        .with_sun_cascades_bytes(Some(&saved))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sun_cascades_patch_preserves_extensions_and_unrelated_settings() {
+        let old = br#"
+            shadow_map_size = 512
+            max_lights = 8
+            tool = 'legacy'
+            [sun_cascades]
+            count = 4
+            distance = 37.5
+            overlap = 0.25
+            vendor = { enabled = true, values = [1, 2] }
+            [studio]
+            grid = true
+            [pak_groups]
+            props = ['/assets/props/']
+            [post_process]
+            taa = true
+            fog = true
+            exposure_mode = 'manual'
+        "#;
+        let mut settings = RenderSettings::parse(old).unwrap();
+        let mut expected: toml::Table = toml::from_slice(old).unwrap();
+        let mut source = old.to_vec();
+        for count in [1, 2, 4, 1] {
+            settings.sun_cascades.count = count;
+            source = settings.with_sun_cascades_bytes(Some(&source)).unwrap();
+            let section = expected["sun_cascades"].as_table_mut().unwrap();
+            if count == 1 {
+                section.remove("count");
+            } else {
+                section.insert("count".into(), i64::from(count).into());
+            }
+            assert_eq!(toml::from_slice::<toml::Table>(&source).unwrap(), expected);
+            assert_eq!(RenderSettings::parse(&source).unwrap(), settings);
+        }
+        settings.sun_cascades = SunCascades::default();
+        let reset = settings.with_sun_cascades_bytes(Some(&source)).unwrap();
+        let section = expected["sun_cascades"].as_table_mut().unwrap();
+        section.remove("distance");
+        section.remove("overlap");
+        assert_eq!(toml::from_slice::<toml::Table>(&reset).unwrap(), expected);
+    }
+
+    #[test]
+    fn sun_cascades_bad_inputs_never_produce_a_partial_patch() {
+        let mut settings = RenderSettings::default();
+        for text in [
+            "count=0",
+            "count=3",
+            "count=2.5",
+            "count='2'",
+            "count=256",
+            "distance=-1",
+            "distance=0",
+            "distance=nan",
+            "distance=inf",
+            "distance=-inf",
+            "distance=1e60",
+            "distance=1e-60",
+            "overlap=nan",
+            "overlap=inf",
+            "overlap=-1e-60",
+            "overlap=0.500000001",
+        ] {
+            let input = format!("[sun_cascades]\n{text}");
+            assert!(RenderSettings::parse(input.as_bytes()).is_err(), "{text}");
+            assert!(
+                settings
+                    .with_sun_cascades_bytes(Some(input.as_bytes()))
+                    .is_err()
+            );
+        }
+        for input in ["sun_cascades = 2", "sun_cascades = []", "[[sun_cascades]]"] {
+            assert!(RenderSettings::parse(input.as_bytes()).is_err(), "{input}");
+        }
+        for (count, distance, overlap) in [(3, 300., 0.), (2, f32::NAN, 0.), (4, 50., 0.6)] {
+            settings.sun_cascades = SunCascades {
+                count,
+                distance,
+                overlap,
+            };
+            assert!(settings.to_toml_bytes().is_err());
+            assert!(settings.with_sun_cascades_bytes(None).is_err());
+            assert!(
+                settings
+                    .with_sun_cascades_bytes(Some(b"max_lights = 8"))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn light_budget_preserves_the_previous_effective_limit_when_omitted() {

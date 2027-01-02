@@ -22,10 +22,11 @@ pub(crate) struct CascadeSettings {
 
 impl Default for CascadeSettings {
     fn default() -> Self {
+        let request = crate::render::SunCascades::default();
         Self {
-            count: 1,
-            distance: 100.,
-            overlap: 0.1,
+            count: request.count,
+            distance: request.distance,
+            overlap: request.overlap,
             max_atlas_bytes: 4096 * 8192 * 4,
         }
     }

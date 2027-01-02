@@ -251,6 +251,16 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 主管复跑[受控组件](../../engine/editor/ui/src/panels/SunCascadesSettings.tsx)的 TypeScript 类型检查及 [5 组离线交互测试](../../engine/editor/ui/src/panels/SunCascadesSettings.test.mjs)，均通过。初版会提交 `1e-60` 和 `1e60` 米，转成渲染器使用的单精度浮点数后分别为零和无穷大。修正后，独立挂载复测 12 个距离和 5 个过渡比例边界，两个非法距离均未提交，`1e-44` 与 `3.4028235e38` 米均按输入值各提交一次。实际级数变化不回写请求值。测试由内存中的父组件接收结果，工程写盘、宿主撤销及真实相机读数待接入后验证。
 
+#### 级联阴影工程配置与 Boot v2
+
+已接收[工程设置](../../engine/tools/resource-build/project.rs)和[发布清单](../../engine/tools/cli/project_assets.rs)的级联请求。`settings/render.toml` 的 `[sun_cascades]`、[Boot v2](../../engine/runtime/fileloader/ui_asset.rs) 和渲染器直调共用 [SunCascades](../../engine/runtime/render/sun_cascades.rs) 的校验规则。默认配置可省略。单级下填写的非默认距离和过渡比例会保留，更新或重置时同表扩展键、其他表、后处理和 `pak_groups` 仍在。
+
+主管在 `0da9e0d` 工作树复跑 26 项 Release 定向测试，再用同批测试程序补跑 13 项回归。运行时 20 项、资源构建 12 项、CLI 7 项均通过。距离 `1e-44` 和 `3.4028235e38` 米能往返，`1e-60` 和 `1e60` 米会被拒绝。比例 `0.500000001` 在转成单精度之前即被拒绝。云包直接反序列化内嵌清单时也会拒绝非法距离。
+
+[跨端发布测试](../../engine/tools/cli/release.rs)核对目录与 ZIP 工程读取结果。Web、Windows DX12、Windows Vulkan、Android 各用同一目录工程依次验证缺文件、四级、二级、单级自定义距离和移除配置表。普通清单和签名云清单均随请求变更，热缓存下 `game.fpak` 摘要及云资产对象保持一致。另通过旧清单回环加载、离线缓存、分区地图及多场景回归。
+
+以上验证使用真实资源包、测试签名和占位的平台二进制描述符。播放器启动、窗口重建、多相机实际级数、编辑器撤销与重做仍待接入验证。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

@@ -23,6 +23,7 @@ pub mod scene_draw;
 #[path = "shader/shader.rs"]
 pub mod shader;
 pub mod skinning;
+mod sun_cascades;
 pub mod sync;
 #[path = "view/view.rs"]
 pub mod view;
@@ -31,6 +32,7 @@ pub use baked_light_occlusion::{BakedLightOccluderGpu, BakedLightOcclusion, MAX_
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings, RenderQualitySettings};
+pub use sun_cascades::SunCascades;
 pub use sync::{
     EnvironmentProxyDesc, LightProxy, MeshProxyDesc, RenderCamera, RenderScene, RenderStateDelta,
     SceneDelta, ScenePrimitive, TransformDelta, compute_world_aabb, extract_world_delta,
